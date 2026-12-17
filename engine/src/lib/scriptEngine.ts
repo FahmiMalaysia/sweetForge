@@ -64,7 +64,7 @@ import {
   requireSoundFound,
   requireNumber,
   type ErrorReporterCtx,
-} from "./errorReporter";
+  drainEngineDiagnostics } from "./errorReporter";
 import { isScriptOnlyObject } from "./objectFactories";
 import { composeChildWorld, childLocalFromWorld } from "./childUtils";
 
@@ -6949,6 +6949,12 @@ export function runEvent(
   touchType?: string,
   targetName?: string,
 ) {
+  // ENGINE DIAGNOSTICS: fizik layer (physicsWorld) push amaran (wheel joint
+  // tak terbina, chassis tanpa badan) ke queue bersama — longgarkan ke
+  // runtimeErrors supaya keluar dalam Debug Run console sama seperti error
+  // skrip. reportWarning dedup ikut mesej, jadi spam frame diserap.
+  for (const diag of drainEngineDiagnostics()) reportWarning(ctx, diag.msg);
+
   // Find matching events
   const isBroadcastEventWithTouchTypeFilter =
     eventName === "event_collision_enter" ||

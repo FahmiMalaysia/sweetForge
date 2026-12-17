@@ -124,6 +124,38 @@ export function closestMatch(input: string, candidates: string[]): string {
 }
 
 /* ------------------------------------------------------------------ *
+ * Public: engine (non-script) diagnostics queue
+ * ------------------------------------------------------------------ *
+ * Fizik layer (physicsWorld) berjalan LUAR ctx skrip — sebelum ni amaran
+ * seperti "[wheel] no chassis target" hanya console.warn yang pengguna tak
+ * nampak. Queue ni dikongsi: fizik push (dedup ikut key), run loop drain
+ * ke ctx.runtimeErrors supaya amaran keluar dalam Debug Run console sama
+ * seperti error skrip (merah/kuning).
+ */
+const engineDiagnostics: { key: string; msg: string; time: number }[] = [];
+
+/** Push a physics/engine warning (dedup ikut key, window 2s, cap 50). */
+export function pushEngineDiagnostic(key: string, msg: string): void {
+  const now = performance.now();
+  const existing = engineDiagnostics.find((d) => d.key === key);
+  if (existing) {
+    if (now - existing.time > 2000) {
+      existing.time = now;
+      existing.msg = msg;
+    }
+    return;
+  }
+  engineDiagnostics.push({ key, msg, time: now });
+  if (engineDiagnostics.length > 50) engineDiagnostics.splice(0, engineDiagnostics.length - 50);
+}
+
+/** Ambil & kosongkan semua diagnostic menunggu (dipanggil setiap frame run). */
+export function drainEngineDiagnostics(): { key: string; msg: string }[] {
+  if (engineDiagnostics.length === 0) return [];
+  return engineDiagnostics.splice(0, engineDiagnostics.length);
+}
+
+/* ------------------------------------------------------------------ *
  * Public: suggestion helpers
  * ------------------------------------------------------------------ */
 

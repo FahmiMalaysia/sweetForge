@@ -62,6 +62,7 @@ import { testCollision, aabbBounds } from "./collisionMath";
 import { resolveWheelFrame, type WheelFrame, type WheelMoveMode } from "./wheelLimits";
 import { getTilemapCollisionCached, tilemapHasCollision } from "./tilemap";
 import { composeChildWorld, childLocalFromWorld } from "./childUtils";
+import { pushEngineDiagnostic } from "./errorReporter";
 
 export const PX_PER_M = 25;
 const FIXED_DT = 1 / 60;
@@ -669,8 +670,12 @@ export function syncWheelComponents(objects: any[]): number {
       } else {
         // DIAGNOSTIK (bug laporan pengguna "wheel di tayar glitch"): komponen
         // wheel tanpa chassis boleh dicapai = sambungan TIDAK dibina — tayar
-        // jatuh bebas. Pesan English (konvensyen errorReporter).
-        console.warn(`[wheel] object "${obj.name || obj.id}" has a wheel component but no chassis target — add it as a CHILD of the car body, or set the wheel component's Target chassis in the Inspector.`);
+        // jatuh bebas MELAMPAUI semua had suspensi (bukan bug had; sambungan
+        // memang tak wujud). Pesan English (konvensyen errorReporter) —
+        // keluar dalam Debug Run console melalui engine diagnostics queue.
+        const msg = `Wheel "${obj.name || obj.id}" has a wheel component but no chassis target — it will fall freely past its travel limits. Add it as a CHILD of the car body (Target = parent), or set the wheel component's Target chassis in the Inspector.`;
+        console.warn(`[wheel] ${msg}`);
+        pushEngineDiagnostic(`wheel-no-chassis:${obj.id}`, msg);
       }
     }
     for (const child of obj.children || []) visit(child, obj);
@@ -804,6 +809,14 @@ function materializeWheelJoints() {
       // sambungan dibina semula di sini secara automatik.
       rec.joint = null;
       rec.jointKind = null;
+      // DIAGNOSTIK: chassis direkodkan tetapi TIDAK berbadan fizik (tiada
+      // Rigidbody) → sambungan takkan pernah terbina → tayar jatuh bebas
+      // melampaui had. Beri amaran yang nampak dalam Debug Run console.
+      if (!chassisEntry && wheelEntry) {
+        const chassisName = registry.get(rec.chassisId)?.obj?.name || rec.chassisId;
+        const wheelName = wheelEntry.obj?.name || rec.wheelId;
+        pushEngineDiagnostic(`wheel-no-body:${rec.wheelId}`, `Wheel "${wheelName}" targets chassis "${chassisName}" which has no physics body — add a Rigidbody component to it, or parent the wheel directly to the car body.`);
+      }
       continue;
     }
     if (rec.joint && rec.dirty) {

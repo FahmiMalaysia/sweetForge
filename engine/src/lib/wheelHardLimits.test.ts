@@ -37,6 +37,7 @@ import {
   isLegacyWheelAxis,
 } from "@/lib/wheelLimits";
 import { applyRenderInterpolation, flattenWithWorldTransform } from "@/lib/childUtils";
+import { drainEngineDiagnostics } from "@/lib/errorReporter";
 
 beforeAll(async () => { await initBox2DForTests(); });
 
@@ -492,5 +493,28 @@ describe("applyRenderInterpolation — tayar anak dilukis bersama badan kereta",
     expect([by("p").worldX, by("p").worldY]).toEqual([394.0557978767264, 280.79227965339567]);
     // objek lain tak terusik
     expect([by("o").worldX, by("o").worldY]).toEqual([1, 2]);
+  });
+});
+
+// ================= 7. DIAGNOSTIK: TAYAR TANPA CHASSIS =================
+describe("tayar TANPA chassis target — jatuh bebas + amaran diagnostic", () => {
+  it("tayar longgar (bukan anak badan kereta, tiada targetId) jatuh MELAMPAUI had & amaran keluar", () => {
+    resetPhysicsWorld();
+    const ground = boxObj("ground", 400, 300, 800, 40, { static: true });
+    const car = boxObj("car", 400, 100, 80, 24, { mass: 3 });
+    // Tayar LONGGAR di scene root — bukan anak kereta, tiada targetId.
+    const w = boxObj("w", 380, 140, 12, 12, { mass: 0.5, circle: true });
+    w.components.push(wheelComp({ moveX: false, moveY: true, travelMin: -6, travelMax: 6 }));
+    const objects = [ground, car, w];
+    const velocities: Velocity[] = collectIds(objects).map((id) => ({ id, vx: 0, vy: 0, vrot: 0 }));
+    // tiada chassis boleh dicapai → 0 sambungan diminta
+    expect(syncWheelComponents(objects)).toBe(0);
+    for (let i = 0; i < 60; i++) step(objects, velocities);
+    // Bukan bug had: sambungan memang tak wujud → tayar jatuh bebas seperti
+    // badan biasa, jauh melebihi travelMax 6px (laporan "terlepas dari max").
+    expect(w.transform.y - 140).toBeGreaterThan(50);
+    // Amaran diagnostic muncul dalam queue engine diagnostics (Debug console).
+    const diags = drainEngineDiagnostics();
+    expect(diags.some((d) => d.msg.includes("no chassis target"))).toBe(true);
   });
 });
