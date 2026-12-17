@@ -1078,6 +1078,44 @@ function measureWheel(rec: WheelJointRecord): WheelMeasure | null {
  * luar had dev — hentaman kuat, jatuh tinggi atau lantunan sekalipun.
  */
 const WHEEL_CLAMP_VELOCITY_ITERATIONS = 4;
+
+/** (v2.0.5) TALI KESELAMATAN: selepas had suspensi dikuatkuasakan, kekunci
+ * pusat tayar dalam kotak MESIN di sekeliling titik rehat (chassis-local).
+ * Kalau solver pernah meletup (hentaman melampau/teleport), tayar TIDAKKAN
+ * terpelanting jauh dari badan kereta — di-snap balik ke sempadan dan
+ * halajunya diredam. Selepas fix frame-live write-back ni jarang terpicu;
+ * ia jaminan keras laporan "tayar glitch terpelanting jauh" tidak berulang. */
+const WHEEL_CONTAIN_MARGIN_PX = 40;
+function containWheels() {
+  if (!box2d || !world || wheelJoints.size === 0 || !V1 || !V2) return;
+  for (const rec of wheelJoints.values()) {
+    if (!rec.joint) continue;
+    const we = registry.get(rec.wheelId);
+    const ce = registry.get(rec.chassisId);
+    if (!we?.body || !ce?.body) continue;
+    try {
+      const wp = we.body.GetPosition();
+      V1.Set(wp.get_x(), wp.get_y());
+      const local = ce.body.GetLocalPoint(V1);
+      const dx = local.get_x() - rec.restLx;
+      const dy = local.get_y() - rec.restLy;
+      const travelPx = Math.max(Math.abs(Number(rec.travelMax) || 0), Math.abs(Number(rec.travelMin) || 0));
+      const boundM = (travelPx + WHEEL_CONTAIN_MARGIN_PX) / PX_PER_M;
+      const dist = Math.sqrt(dx * dx + dy * dy);
+      if (dist <= boundM || dist < 1e-9) continue;
+      const k = boundM / dist;
+      V1.Set(rec.restLx + dx * k, rec.restLy + dy * k);
+      const worldPt = ce.body.GetWorldPoint(V1);
+      V2.Set(worldPt.get_x(), worldPt.get_y());
+      we.body.SetTransform(V2, we.body.GetAngle());
+      // Redam separuh halaju tayar — buang tenaga letupan solver.
+      const v = we.body.GetLinearVelocity();
+      V1.Set(v.get_x() * 0.5, v.get_y() * 0.5);
+      we.body.SetLinearVelocity(V1);
+    } catch { /* badan mati di tengah frame */ }
+  }
+}
+
 function enforceWheelLimits() {
   if (!box2d || !world || wheelJoints.size === 0) return;
   let violated: WheelMeasure[] | null = null;
@@ -1179,38 +1217,6 @@ function ancestorChain(root: any, target: any, depth = 0): any[] | null {
     if (sub) { sub.unshift(root); return sub; }
   }
   return null;
-}
-
-/**
- * FIX (v1.5.11 — "bila kereta jatuh tayar jatuh lebih laju / terlepas"):
- * tayar yang jadi ANAK badan kereta (setup yang disyorkan) ditulis balik
- * sebagai `dunia − offset parent`, tetapi offset itu dicap SEBELUM step —
- * badan kereta pula bergerak dalam step yang sama. Hasilnya transform lokal
- * tayar terlebih sebanyak pergerakan kereta frame itu (v·dt: 25px pada
- * 1500px/s), dilukis terkehadapan, dan frame berikutnya tayar DITELEPORT ke
- * situ lalu disentap balik oleh sambungan (gegar + hanyut X).
- * Sambungan sudah memindahkan gerakan kereta ke tayar secara fizik, jadi
- * untuk tayar bersambung kita tolak pergerakan rantaian parent frame ini.
- */
-function fixChildWheelWriteBack() {
-  for (const rec of wheelJoints.values()) {
-    if (!rec.joint) continue;
-    const we = registry.get(rec.wheelId);
-    const ce = registry.get(rec.chassisId);
-    if (!we || !ce || !we.obj?.transform) continue;
-    if (we.kind === "static" || we.kind === "none") continue;
-    const chain = ancestorChain(ce.obj, we.obj);
-    if (!chain) continue;
-    let dx = 0, dy = 0, drot = 0;
-    for (let i = 0; i < chain.length; i++) {
-      const ae = registry.get(chain[i]?.id);
-      if (ae && ae.obj === chain[i]) { dx += ae.wbDx; dy += ae.wbDy; drot += ae.wbDrot; }
-    }
-    if (dx === 0 && dy === 0 && drot === 0) continue;
-    we.obj.transform.x -= dx;
-    we.obj.transform.y -= dy;
-    if (we.kind === "dynamic") we.obj.transform.rot -= drot;
-  }
 }
 
 function getComps(obj: any) {
@@ -1439,6 +1445,42 @@ function parentWorldOffset(obj: any): { x: number; y: number; rot: number } {
   };
 }
 
+// (v2.0.5) Rujukan parent HIDUP per frame — WeakMap (bukan property pada
+// objek) supaya serialisasi projek (JSON.stringify) kekal selamat. Di-stamp
+// oleh flattenForCollision setiap frame; dibaca oleh write-back & diagnostik.
+const parentRefs = new WeakMap<object, any>();
+export function stampParentRef(obj: any, parent: any): void {
+  if (obj) parentRefs.set(obj, parent ?? null);
+}
+export function getParentRef(obj: any): any {
+  return obj ? (parentRefs.get(obj) ?? null) : null;
+}
+
+/** (v2.0.5) Frame parent LIVE (pasca-step) — berbeza daripada
+ * parentWorldOffset (stamp pra-step): jalan rujukan parent HIDUP (_parentRef)
+ * dan baca transform SEMASA. Write-back panggil ini selepas parent ditulis
+ * (entries disort ikut kedalaman pohon). Memo per-frame melalui `memo`. */
+function liveParentWorldFrame(
+  obj: any,
+  memo: Map<any, { x: number; y: number; rot: number }>,
+  guard = 0,
+): { x: number; y: number; rot: number } {
+  const cached = memo.get(obj);
+  if (cached) return cached;
+  const parent = getParentRef(obj);
+  let f: { x: number; y: number; rot: number };
+  if (!parent || guard > 32) {
+    f = { x: 0, y: 0, rot: 0 };
+  } else {
+    const pf = liveParentWorldFrame(parent, memo, guard + 1);
+    const t = parent.transform || {};
+    const w = composeChildWorld(pf.x, pf.y, pf.rot, Number(t.x || 0), Number(t.y || 0));
+    f = { x: w.x, y: w.y, rot: pf.rot + Number(t.rot || 0) };
+  }
+  memo.set(obj, f);
+  return f;
+}
+
 /** World-space view of an object for geometry queries (testCollision /
  * aabbBounds read obj.transform directly). Returns the object itself when
  * there is no parent offset — zero cost for flat scenes. */
@@ -1480,6 +1522,11 @@ function createBodyFor(obj: any, rb: any, coll: any, kind: string, worldGravity:
   bd.linearDamping = kind === "dynamic" && gravityScale === 0 ? 0.693 : 0;
   bd.angularDamping = 0.12;
   bd.allowSleep = kind === "dynamic";
+  // (v2.0.5) CCD (continuous collision detection) untuk semua badan dynamic:
+  // halaju tinggi (jatuh melampau / letupan solver) tidak lagi MEROBOS
+  // lantai nipis dan "terkeluar dari fizik" — laporan pengguna. Kos rendah
+  // untuk bilangan badan kecil enjin ini.
+  bd.bullet = kind === "dynamic";
   bd.awake = true;
   const body = world.CreateBody(bd);
   bd.__destroy__();
@@ -1599,6 +1646,21 @@ function syncBodies(allObjs: any[], velMap: Map<string, Velocity>, worldGravity:
     seen.add(obj.id);
     const { rb, coll } = getComps(obj);
     const kind = bodyKindOf(obj, rb, coll, velMap.get(obj.id));
+    // (v2.0.5) DIAGNOSTIK — laporan pengguna "rigidbody anak dalam parent
+    // yang ada rigidbody juga rosak": dua badan dynamic bersarang TANPA
+    // sambungan (wheel component) ialah DUA BADAN BEBAS — anak tidak ikut
+    // parent dan fiziknya kelihatan "rosak". Beri amaran yang nampak dalam
+    // Debug Run console (sama seperti wheel-no-chassis v2.0.3).
+    if (kind === "dynamic" && !wheelJoints.has(obj.id) &&
+        !(obj.components || []).some((c: any) => c?.type === "wheel")) {
+      const par = getParentRef(obj);
+      if (par && par.id) {
+        const pe = registry.get(par.id);
+        if (pe && pe.obj === par && pe.kind === "dynamic") {
+          pushEngineDiagnostic(`nested-dynamic:${obj.id}`, `Object "${obj.name || obj.id}" has a Rigidbody inside parent "${par.name || par.id}" which also has one — the child simulates independently and will NOT follow the parent. Attach it with a wheel component (Target chassis = parent), or remove the child's Rigidbody.`);
+        }
+      }
+    }
     const existing = registry.get(obj.id);
 
     if (!existing) {
@@ -1807,19 +1869,42 @@ export function stepPhysicsWorld(
     // HAD KERAS tayar: selepas SETIAP step, bukan sekali per frame — frame
     // perlahan (2–4 step) pun tak boleh melepaskan tayar keluar had.
     enforceWheelLimits();
+    // (v2.0.5) Tali keselamatan: tayar tidak boleh terpelanting jauh.
+    containWheels();
   }
 
   // === WRITE BACK ===
-  // World → local: subtract the SAME parent offset this frame's flatten
-  // stamped (so a moved parent keeps the body glued to its rendered spot).
-  for (const [id, entry] of registry) {
+  // (v2.0.5) FRAME PARENT LIVE (pasca-step): local anak dikira TERUS dalam
+  // frame semasa parent (walk _parentRef; parent ditulis DAHULU — sort ikut
+  // kedalaman pohon). Ini membetulkan punca "tayar terpelanting bila kereta
+  // terpusing": dulu write-back guna stamp pra-step lalu
+  // fixChildWheelWriteBack menolak delta parent dengan rumusan yang SALAH
+  // bila parent berputar (delta diterjemah tanpa diputar ke frame baharu &
+  // offset anak tidak dirotasi) → tayar di-teleport sedikit SETIAP frame
+  // sementara kereta berpusing → solver membalas → letupan tenaga → tayar
+  // terpelanting jauh / terobos fizik. Kini komposisi EKSAK untuk kedalaman
+  // dan rotasi arbitrari; fixChildWheelWriteBack dibuang sepenuhnya.
+  const wbEntries = Array.from(registry.entries());
+  const depthMemo = new Map<any, number>();
+  const chainDepth = (o: any, guard = 0): number => {
+    if (guard > 32) return 0;
+    const c = depthMemo.get(o);
+    if (c !== undefined) return c;
+    const pr = getParentRef(o);
+    const d = pr ? chainDepth(pr, guard + 1) + 1 : 0;
+    depthMemo.set(o, d);
+    return d;
+  };
+  wbEntries.sort((a, b) => chainDepth(a[1].obj) - chainDepth(b[1].obj));
+  const liveFrameMemo = new Map<any, { x: number; y: number; rot: number }>();
+  for (const [id, entry] of wbEntries) {
     const { obj, coll, kind, body } = entry;
     entry.wbDx = 0; entry.wbDy = 0; entry.wbDrot = 0;
     if (kind === "static" || kind === "none") continue;
     const pos = body.GetPosition();
     const offX = coll ? Number(coll.offsetX || 0) : 0;
     const offY = coll ? Number(coll.offsetY || 0) : 0;
-    const pw = parentWorldOffset(obj);
+    const pw = liveParentWorldFrame(obj, liveFrameMemo);
     if (!obj.transform) obj.transform = { x: 0, y: 0, sX: 50, sY: 50, rot: 0, anchor: "free" };
     // INTERPOLATION STASH (slices > 0 only): before overwriting the
     // transform with the freshly-stepped state, remember the PREVIOUS
@@ -1881,10 +1966,6 @@ export function stepPhysicsWorld(
     if (Math.abs(vrot) < 0.8) vrot = 0; // deadsnap — sub-visible spins stop
     vel.vx = vx; vel.vy = vy; vel.vrot = vrot;
   }
-
-  // Tayar yang jadi ANAK badan kereta: buang pergerakan parent frame ini
-  // daripada transform lokalnya (lihat fixChildWheelWriteBack).
-  if (wheelJoints.size > 0) fixChildWheelWriteBack();
 
   // === RENDER INTERPOLATION STAMP ===
   // Stamp every simulated object with the BLENDED render transform

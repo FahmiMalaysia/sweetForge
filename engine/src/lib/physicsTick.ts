@@ -28,7 +28,7 @@
 import type { RunState } from "./useScriptRunner";
 import { aabbBounds } from "./collisionMath";
 import { composeChildWorld } from "./childUtils";
-import { stepPhysicsWorld, isPlanckOwned } from "./physicsWorld";
+import { stepPhysicsWorld, isPlanckOwned, stampParentRef } from "./physicsWorld";
 
 export type { PhysicsContact } from "./physicsWorld";
 
@@ -188,11 +188,16 @@ export function applyVelRecursive(
  */
 export function flattenForCollision(objs: any[]): any[] {
   const result: any[] = [];
-  function traverse(arr: any[], px: number, py: number, prot: number) {
+  // (v2.0.5) parentObj dihantar turun: setiap objek mendapat RUJUKAN HIDUP
+  // ke parentnya (WeakMap dalam physicsWorld — bukan property pada objek,
+  // jadi serialisasi projek JSON kekal selamat). Write-back fizik guna ini
+  // untuk kira frame parent PASCA-STEP dengan eksak.
+  function traverse(arr: any[], px: number, py: number, prot: number, parentObj: any) {
     for (const o of arr) {
       (o as any)._pwx = px;
       (o as any)._pwy = py;
       (o as any)._pwrot = prot;
+      stampParentRef(o, parentObj);
       result.push(o);
       if (o.children && o.children.length > 0) {
         // v2.0.2 ORBIT: world pos objek ini = parent + R(parentRot)·local —
@@ -209,11 +214,12 @@ export function flattenForCollision(objs: any[]): any[] {
           w.x,
           w.y,
           prot + Number(o.transform?.rot || 0),
+          o,
         );
       }
     }
   }
-  traverse(objs, 0, 0, 0);
+  traverse(objs, 0, 0, 0, null);
   return result;
 }
 
