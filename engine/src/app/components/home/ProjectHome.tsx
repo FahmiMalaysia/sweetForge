@@ -23,6 +23,7 @@ import {
   Wrench,
   Bell,
   Smartphone,
+  X,
 } from "lucide-react";
 import { t, useLanguage } from "@/lib/i18n";
 import { HomeSettingsModal } from "./HomeSettingsModal";
@@ -755,40 +756,23 @@ export function ProjectHome({
       )}
 
       {/* APK Converter (web) — dibuka DALAM app sebagai fullscreen in-app
-          view dengan iframe (tiada tab baharu). Susun atur header sama
-          dengan AccountView / ToolView / InboxView. */}
+          view dengan iframe (tiada tab baharu). Tiada bar atas & tiada teks:
+          kandungan web penuh skrin, hanya icon exit floating dengan shadow. */}
       {apkConverterOpen && (
-        <div className="fixed inset-0 z-50 bg-[#1e1e1e] flex flex-col">
-          <div className="flex items-center gap-3 px-4 py-3 border-b border-[#2a2a2a] bg-[#262626]">
-            <button
-              onClick={() => setApkConverterOpen(false)}
-              className="p-1.5 rounded hover:bg-[#333] text-[#999] hover:text-[#ccc] transition-colors"
-              title="Back"
-              aria-label="Back"
-            >
-              <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M10 19l-7-7m0 0l7-7m-7 7h18" />
-              </svg>
-            </button>
-            <h2 className="text-xs font-bold text-[#e0e0e0] uppercase tracking-wider flex items-center gap-1.5">
-              <Smartphone className="w-3.5 h-3.5" /> {t("home.convert_apk")}
-            </h2>
-            <a
-              href={APK_CONVERTER_URL}
-              target="_blank"
-              rel="noopener noreferrer"
-              className="ml-auto p-1.5 rounded hover:bg-[#333] text-[#999] hover:text-[#ccc] transition-colors"
-              title="Open in new tab (fallback)"
-              aria-label="Open in new tab"
-            >
-              <ExternalLink className="w-3.5 h-3.5" />
-            </a>
-          </div>
+        <div className="fixed inset-0 z-50 bg-[#1e1e1e]">
           <iframe
             src={APK_CONVERTER_URL}
             title="APK Converter"
-            className="flex-1 w-full border-0 bg-white"
+            className="w-full h-full border-0 bg-white"
           />
+          <button
+            onClick={() => setApkConverterOpen(false)}
+            className="absolute top-3 left-3 z-10 p-2.5 rounded-full bg-[#1f1f1f]/95 text-[#e0e0e0] border border-[#3a3a3a] shadow-[0_4px_16px_rgba(0,0,0,0.65)] hover:bg-[#333] hover:text-white transition-colors"
+            title="Exit"
+            aria-label="Exit"
+          >
+            <X className="w-4 h-4" />
+          </button>
         </div>
       )}
 

@@ -30,6 +30,7 @@ import {
   updateCamera,
 } from "../physicsTick";
 import { isPlanckOwned } from "../physicsWorld";
+import { composeChildWorld } from "../childUtils";
 import { byId } from "./helpers";
 import { fireCollisionEventsForContacts, type CollisionFireFn } from "./collisionEvents";
 import type { RuntimeState } from "./types";
@@ -100,8 +101,16 @@ export function applyPhysicsStep(
     if (target) {
       // WORLD-space target (same rule as updateCamera): instance children
       // live at parentOffset + local — _pwx/_pwy stamped by flattenForCollision.
-      const desiredX = Number(target.transform.x || 0) + Number(target._pwx || 0) - Number(state.camera.offsetX || 0);
-      const desiredY = Number(target.transform.y || 0) + Number(target._pwy || 0) - Number(state.camera.offsetY || 0);
+      // v2.0.2 ORBIT: world = parent + R(parentRot)·local — sama dengan renderer.
+      const cw = composeChildWorld(
+        Number(target._pwx || 0),
+        Number(target._pwy || 0),
+        Number(target._pwrot || 0),
+        Number(target.transform.x || 0),
+        Number(target.transform.y || 0),
+      );
+      const desiredX = cw.x - Number(state.camera.offsetX || 0);
+      const desiredY = cw.y - Number(state.camera.offsetY || 0);
       const smooth = Number(state.camera.smooth || 0);
       if (smooth > 0) {
         const factor = 1.0 - Math.pow(0.5, dt * Math.max(1, 11 - smooth) * 2);

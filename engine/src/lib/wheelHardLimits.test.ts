@@ -94,9 +94,15 @@ function makeCar(dropY: number, comp: any, opts: { nested?: boolean; restitution
   const velocities: Velocity[] = ["car", "wl", "wr", "ground"].map((id) => ({ id, vx: 0, vy: 0, vrot: 0 }));
   /** Anjakan tayar dalam BINGKAI badan kereta (px) relatif kedudukan rehat. */
   const travel = (w: any, restX: number) => {
+    if (nested) {
+      // v2.0.2 ORBIT: world offset anak = R(carRot)·local — jadi LOCAL sudah
+      // adalah offset dalam frame badan kereta (write-back songsang R(−rot)
+      // telah terkandung). Tiada putaran tambahan diperlukan.
+      return { x: w.transform.x - restX, y: w.transform.y - 14 };
+    }
     const r = -(car.transform.rot || 0) * Math.PI / 180;
-    const ox = nested ? w.transform.x : w.transform.x - car.transform.x;
-    const oy = nested ? w.transform.y : w.transform.y - car.transform.y;
+    const ox = w.transform.x - car.transform.x;
+    const oy = w.transform.y - car.transform.y;
     return {
       x: ox * Math.cos(r) - oy * Math.sin(r) - restX,
       y: ox * Math.sin(r) + oy * Math.cos(r) - 14,
@@ -476,10 +482,14 @@ describe("applyRenderInterpolation — tayar anak dilukis bersama badan kereta",
     const by = (id: string) => flat.find((f: any) => f.obj.id === id)!;
     // kereta: dunia teradun sendiri
     expect([by("car").worldX, by("car").worldY, by("car").worldRot]).toEqual([390, 275, 8]);
-    // tayar: dunia mentah (372, 314, 40) + delta kereta (−10, −25, −2) + delta sendiri (0, −1, −10)
-    expect([by("w").worldX, by("w").worldY, by("w").worldRot]).toEqual([362, 288, 28]);
-    // anak tanpa fizik pun ikut parent (dahulu tertinggal di kedudukan semasa)
-    expect([by("p").worldX, by("p").worldY]).toEqual([395, 280]);
+    // v2.0.2 ORBIT: dunia mentah tayar = car + R(carRot10°)·(−28,14)
+    //  = (369.9943, 308.9252, 40), kemudian + delta kereta (−10,−25,−2)
+    //  + delta sendiri (0,−1,−10) → (359.9943, 282.9252, 28)
+    expect([by("w").worldX, by("w").worldY, by("w").worldRot]).toEqual([
+      359.9943084283212, 282.92515956749685, 28,
+    ]);
+    // anak tanpa fizik pun ikut parent (orbit: car + R(10°)·(5,5) + delta car)
+    expect([by("p").worldX, by("p").worldY]).toEqual([394.0557978767264, 280.79227965339567]);
     // objek lain tak terusik
     expect([by("o").worldX, by("o").worldY]).toEqual([1, 2]);
   });

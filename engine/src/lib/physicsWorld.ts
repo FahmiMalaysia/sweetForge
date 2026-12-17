@@ -61,6 +61,7 @@
 import { testCollision, aabbBounds } from "./collisionMath";
 import { resolveWheelFrame, type WheelFrame, type WheelMoveMode } from "./wheelLimits";
 import { getTilemapCollisionCached, tilemapHasCollision } from "./tilemap";
+import { composeChildWorld, childLocalFromWorld } from "./childUtils";
 
 export const PX_PER_M = 25;
 const FIXED_DT = 1 / 60;
@@ -1432,12 +1433,14 @@ function worldView(obj: any): any {
   const pw = parentWorldOffset(obj);
   if (pw.x === 0 && pw.y === 0 && pw.rot === 0) return obj;
   const t = obj.transform || {};
+  // v2.0.2 ORBIT: sama komposisi dengan renderer/flattenForCollision.
+  const w = composeChildWorld(pw.x, pw.y, pw.rot, Number(t.x || 0), Number(t.y || 0));
   return {
     ...obj,
     transform: {
       ...t,
-      x: Number(t.x || 0) + pw.x,
-      y: Number(t.y || 0) + pw.y,
+      x: w.x,
+      y: w.y,
       rot: Number(t.rot || 0) + pw.rot,
     },
   };
@@ -1453,7 +1456,10 @@ function createBodyFor(obj: any, rb: any, coll: any, kind: string, worldGravity:
   bd.type = kind === "dynamic" ? box2d.b2_dynamicBody
     : kind === "kinematic" ? box2d.b2_kinematicBody
     : box2d.b2_staticBody;
-  bd.position.Set((Number(t.x || 0) + offX + pw.x) / PX_PER_M, -(Number(t.y || 0) + offY + pw.y) / PX_PER_M);
+  // v2.0.2 ORBIT: world = parent + R(parentRot)·(local + collOffset) —
+  // sama komposisi dengan renderer; root & parent tegak kekal seperti lama.
+  const wpos = composeChildWorld(pw.x, pw.y, pw.rot, Number(t.x || 0) + offX, Number(t.y || 0) + offY);
+  bd.position.Set(wpos.x / PX_PER_M, -wpos.y / PX_PER_M);
   bd.angle = -(Number(t.rot || 0) + pw.rot) * DEG2RAD;
   bd.fixedRotation = kind === "dynamic" ? !!rb?.freezeRotation : false;
   bd.gravityScale = gravityScale;
@@ -1733,8 +1739,10 @@ export function stepPhysicsWorld(
     // and wakes. Box2D's SetTransform does NOT auto-wake, so SetAwake
     // comes first — a genuine teleport re-settles at the new location
     // instead of floating frozen.
-    const nx = (Number(t.x || 0) + offX + pw.x) / PX_PER_M;
-    const ny = -(Number(t.y || 0) + offY + pw.y) / PX_PER_M;
+    // v2.0.2 ORBIT: sama komposisi dengan createBodyFor / renderer.
+    const wposSync = composeChildWorld(pw.x, pw.y, pw.rot, Number(t.x || 0) + offX, Number(t.y || 0) + offY);
+    const nx = wposSync.x / PX_PER_M;
+    const ny = -wposSync.y / PX_PER_M;
     const nAngle = -(Number(t.rot || 0) + pw.rot) * DEG2RAD;
     const bp = body.GetPosition();
     const moved = Math.abs(bp.get_x() - nx) > 1e-6 || Math.abs(bp.get_y() - ny) > 1e-6 ||
@@ -1822,8 +1830,19 @@ export function stepPhysicsWorld(
     const oldX = Number(obj.transform.x || 0);
     const oldY = Number(obj.transform.y || 0);
     const oldRot = Number(obj.transform.rot || 0);
-    obj.transform.x = pos.get_x() * PX_PER_M - offX - pw.x;
-    obj.transform.y = -pos.get_y() * PX_PER_M - offY - pw.y;
+    // v2.0.2 ORBIT write-back: body world = parent + R(parentRot)·(local + off)
+    // → local = R(−parentRot)·(world − parent) − off. Parent putar → anak
+    // di-write-back pada posisi LOCAL yang betul (ikut orbit), bukan lagi
+    // local dijadikan world − parent linear.
+    const wscreen = childLocalFromWorld(
+      pos.get_x() * PX_PER_M,
+      -pos.get_y() * PX_PER_M,
+      pw.x,
+      pw.y,
+      pw.rot,
+    );
+    obj.transform.x = wscreen.x - offX;
+    obj.transform.y = wscreen.y - offY;
     if (kind === "dynamic") obj.transform.rot = -body.GetAngle() * RAD2DEG - pw.rot;
     entry.wbDx = obj.transform.x - oldX;
     entry.wbDy = obj.transform.y - oldY;

@@ -52,16 +52,19 @@ function makeContext(): Ctx {
 }
 
 describe("transform world coordinates (Python API)", () => {
-  it("get_world_x/y/rotation walk the parent chain (additive)", () => {
+  it("get_world_x/y/rotation walk the parent chain (orbit — offset di-putar ikut rot parent)", () => {
     const ctx = makeContext();
     runEvent(
       parseScript('on run:\n    g.wx = get_world_x("Child")\n    g.wy = get_world_y("Child")\n    g.wr = get_world_rotation("Child")'),
       "event_run",
       ctx,
     );
-    expect((ctx.globals as any).wx).toBe(110); // 100 + 10
-    expect((ctx.globals as any).wy).toBe(70); // 50 + 20
-    expect((ctx.globals as any).wr).toBe(35); // 30 + 5
+    // v2.0.2 ORBIT: world = parent(100,50,rot30) + R(30°)·(10,20)
+    //  x = 100 + 10·cos30 − 20·sin30 = 98.66025403784439
+    //  y =  50 + 10·sin30 + 20·cos30 = 72.32050807568877
+    expect((ctx.globals as any).wx).toBeCloseTo(98.66025403784439, 6);
+    expect((ctx.globals as any).wy).toBeCloseTo(72.32050807568877, 6);
+    expect((ctx.globals as any).wr).toBe(35); // rot kekal aditif: 30 + 5
   });
 
   it("get_position_x/y stay LOCAL (parent-relative)", () => {
@@ -82,8 +85,9 @@ describe("transform world coordinates (Python API)", () => {
       "event_run",
       ctx,
     );
-    expect((ctx.globals as any).ax).toBe(110);
-    expect((ctx.globals as any).ay).toBe(70);
+    // v2.0.2 ORBIT: sama dengan test get_world_* di atas.
+    expect((ctx.globals as any).ax).toBeCloseTo(98.66025403784439, 6);
+    expect((ctx.globals as any).ay).toBeCloseTo(72.32050807568877, 6);
     expect((ctx.globals as any).ar).toBe(35);
   });
 

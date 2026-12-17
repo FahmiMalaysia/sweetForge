@@ -66,6 +66,7 @@ import {
   type ErrorReporterCtx,
 } from "./errorReporter";
 import { isScriptOnlyObject } from "./objectFactories";
+import { composeChildWorld, childLocalFromWorld } from "./childUtils";
 
 export type Token = {
   type: "keyword" | "ident" | "number" | "string" | "op" | "newline" | "indent" | "eof";
@@ -3478,30 +3479,33 @@ function keyState(ctx: Ctx, key: string, kind: "down" | "pressed" | "released") 
  * This matches the engine's existing flattenWithWorldTransform in childUtils.ts
  * and the editor's preview rendering. (Note: this is a simplification — true
  * rigid-body transform composition would rotate the child's offset by the
- * parent's rotation. But the engine has always used additive composition,
- * so we match that to keep runtime == editor preview.)
+ * parent's rotation. Since v2.0.2 the engine composes children ORBIT-style
+ * (world = parent + R(parentRot)·local) everywhere — renderer, physics and
+ * scripts share one semantics, so runtime == editor preview.)
  *
  * Cycle safety: track visited parentIds to prevent infinite loops if the
  * tree is malformed (circular parentId references).
  */
 function getWorldTransform(obj: any, ctx?: Ctx): { x: number; y: number; rot: number } {
   if (!obj || !obj.transform) return { x: 0, y: 0, rot: 0 };
-  let x = obj.transform.x || 0;
-  let y = obj.transform.y || 0;
-  let rot = obj.transform.rot || 0;
-  if (!ctx) return { x, y, rot }; // no context → return local (root-relative)
+  const local = { x: obj.transform.x || 0, y: obj.transform.y || 0, rot: obj.transform.rot || 0 };
+  if (!ctx) return { ...local }; // no context → return local (root-relative)
+  // v2.0.2 ORBIT: world = parentWorld + R(parentWorldRot)·local — konsisten
+  // dengan flattenWithWorldTransform (renderer) & flattenForCollision (physics).
   let currentId = obj.parentId;
   const visited = new Set<string>();
   while (currentId && !visited.has(currentId)) {
     visited.add(currentId);
     const parent = findObjectById(ctx, currentId);
     if (!parent || !parent.transform) break;
-    x += parent.transform.x || 0;
-    y += parent.transform.y || 0;
-    rot += parent.transform.rot || 0;
+    const pw = getWorldTransform(parent, ctx);
+    const w = composeChildWorld(pw.x, pw.y, pw.rot, local.x, local.y);
+    local.x = w.x;
+    local.y = w.y;
+    local.rot = pw.rot + (obj.transform.rot || 0);
     currentId = parent.parentId;
   }
-  return { x, y, rot };
+  return { x: local.x, y: local.y, rot: local.rot };
 }
 
 /**
@@ -3611,18 +3615,22 @@ function runtimeCreateObject(ctx: Ctx, args: any[], kwargs: Record<string, any>)
   let worldX: number;
   let worldY: number;
   let worldRot: number;
-  if (kwargs.x !== undefined) {
-    worldX = parentWorld ? parentWorld.x + Number(kwargs.x) : Number(kwargs.x);
+  if (kwargs.x !== undefined || kwargs.y !== undefined) {
+    // v2.0.2 ORBIT: kwargs.x/y adalah LOCAL kepada parent → world =
+    // parentWorld + R(parentRot)·(lx, ly), bukan tambahan linear lagi.
+    // Axis yang tiada kwargs guna local transform clone sendiri.
+    const lx = kwargs.x !== undefined ? Number(kwargs.x) : clone.transform.x;
+    const ly = kwargs.y !== undefined ? Number(kwargs.y) : clone.transform.y;
+    const cw = parentWorld
+      ? composeChildWorld(parentWorld.x, parentWorld.y, parentWorld.rot, lx, ly)
+      : { x: lx, y: ly };
+    worldX = cw.x;
+    worldY = cw.y;
   } else if (rel) {
     worldX = baseX + dx;
-  } else {
-    worldX = clone.transform.x;
-  }
-  if (kwargs.y !== undefined) {
-    worldY = parentWorld ? parentWorld.y + Number(kwargs.y) : Number(kwargs.y);
-  } else if (rel) {
     worldY = baseY + dy;
   } else {
+    worldX = clone.transform.x;
     worldY = clone.transform.y;
   }
   if (kwargs.rot !== undefined) {
@@ -3637,8 +3645,10 @@ function runtimeCreateObject(ctx: Ctx, args: any[], kwargs: Record<string, any>)
   // - If parent specified: clone is a child of parent → local = world - parentWorld.
   // - If no parent: clone is a root object → local = world.
   if (parent && parentWorld) {
-    clone.transform.x = worldX - parentWorld.x;
-    clone.transform.y = worldY - parentWorld.y;
+    // v2.0.2 ORBIT inverse: local = R(−parentRot)·(world − parent).
+    const lw = childLocalFromWorld(worldX, worldY, parentWorld.x, parentWorld.y, parentWorld.rot);
+    clone.transform.x = lw.x;
+    clone.transform.y = lw.y;
     clone.transform.rot = worldRot - parentWorld.rot;
   } else {
     clone.transform.x = worldX;

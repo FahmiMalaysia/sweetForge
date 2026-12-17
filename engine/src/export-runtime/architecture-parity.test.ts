@@ -187,7 +187,9 @@ describe("architecture: container + child render parity", () => {
       (group as HTMLElement).style.backgroundColor === "rgb(0, 255, 0)",
     ) as HTMLElement | undefined;
     expect(child).toBeDefined();
-    expect(child!.style.clipPath).toBe("polygon(-25px 40px, 75px 40px, 75px 90px, -25px 90px)");
+    // v2.0.2 ORBIT: anak di local (40,0) dalam parent rot-90 kini mengorbit ke
+    // world (0,40) — clip rect dinyatakan dalam frame lokal anak yang baru.
+    expect(child!.style.clipPath).toBe("polygon(-65px 0px, 35px 0px, 35px 50px, -65px 50px)");
     game.stop();
   });
 

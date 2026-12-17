@@ -10,6 +10,56 @@
 import type { RenderObject } from "./types";
 import { generateId, DUMMY_COLORS, genUniqueId } from "./utils";
 
+/**
+ * v2.0.2 CHILD ORBIT SEMANTICS — anak ikut posisi SEBENAR parent.
+ *
+ * Dahulu: world = parentPos + local (komposisi aditif murni — offset anak
+ * TIDAK diputar bila parent berputar). Wheel/disc child badan kereta yang
+ * diputar 90° kekal di sisi kiri/kanan sedangkan roda sebenar kini di
+ * atas/bawah — "child statik, hanya berputar, tak ikut posisi sebenar".
+ *
+ * Sekarang: world = parentPos + R(parentWorldRot) · local  (offset di-putar
+ * keliling pivot parent — orbit). worldRot kekal aditif:
+ * worldRot = parentWorldRot + localRot.
+ *
+ * Ketepatan konvensyen: ruang skrin y-ke-bawah; matriks putaran yang sama
+ * dengan canvas ctx.rotate(θ): (lx,ly) → (lx·cosθ − ly·sinθ, lx·sinθ + ly·cosθ).
+ * Untuk ROOT (prot = 0) dan parent tak berputar, hasil identik dengan
+ * komposisi lama — tingkah laku projek sedia ada tidak berubah.
+ */
+
+/** Putar offset lokal oleh rotasi darjah (ruang skrin, konvensyen canvas). */
+export function rotateOffsetDeg(lx: number, ly: number, rotDeg: number): { x: number; y: number } {
+  const th = ((Number(rotDeg) || 0) * Math.PI) / 180;
+  const c = Math.cos(th);
+  const s = Math.sin(th);
+  return { x: lx * c - ly * s, y: lx * s + ly * c };
+}
+
+/** Posisi world anak = parent + R(parentRot) · local. */
+export function composeChildWorld(
+  px: number,
+  py: number,
+  prot: number,
+  lx: number,
+  ly: number,
+): { x: number; y: number } {
+  const r = rotateOffsetDeg(lx, ly, prot);
+  return { x: px + r.x, y: py + r.y };
+}
+
+/** Songsang: local anak daripada world position + frame parent. */
+export function childLocalFromWorld(
+  wx: number,
+  wy: number,
+  px: number,
+  py: number,
+  prot: number,
+): { x: number; y: number } {
+  const r = rotateOffsetDeg(wx - px, wy - py, -(Number(prot) || 0));
+  return { x: r.x, y: r.y };
+}
+
 /** Create a child object with default values + guaranteed unique ID. */
 export function createChildObject(
   name: string,
@@ -199,9 +249,12 @@ export function flattenWithWorldTransform(
     // localStorage is a hierarchy-only inactive shelf. Hide the container and
     // its complete subtree from editor/run render flattening.
     if ((obj as any).type === "localStorage") return;
-    // Raw world position (legacy): parentPos + own transform
-    const rawX = parentX + obj.transform.x;
-    const rawY = parentY + obj.transform.y;
+    // v2.0.2 ORBIT: world = parentPos + R(parentRot)·local — offset anak
+    // di-putar keliling pivot parent (ikut rotasi sebenar), bukan lagi
+    // tambahan linear. Root & parent tegak → hasil sama seperti lama.
+    const raw = composeChildWorld(parentX, parentY, parentRot, obj.transform.x, obj.transform.y);
+    const rawX = raw.x;
+    const rawY = raw.y;
     // Jika ada getPosition callback, guna anchored position instead.
     // Ini supaya children di-kira dari parent's DISPLAY position,
     // bukan raw transform (yang tak termasuk anchor offset).

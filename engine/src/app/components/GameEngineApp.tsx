@@ -64,7 +64,7 @@ import { ScriptIcon, NodeIcon, SceneIcon, BlocksIcon } from "./Icons";
 import { parseScript, runEvent, extractFunctions, migrateNodesToCode, type Program } from "@/lib/scriptEngine";
 import { cn, generateId, dedupeObjectIds, DUMMY_COLORS, genUniqueId } from "@/lib/utils";
 import { t, tf, useLanguage } from "@/lib/i18n";
-import { createChildObject, addChildToParent, removeChildFromParent, removeObjectFromTree, updateObjectInTree, addChildToTree, findByIdInTree, flattenWithWorldTransform, computeParallaxFactors } from "@/lib/childUtils";
+import { createChildObject, addChildToParent, removeChildFromParent, removeObjectFromTree, updateObjectInTree, addChildToTree, findByIdInTree, flattenWithWorldTransform, computeParallaxFactors, rotateOffsetDeg, childLocalFromWorld } from "@/lib/childUtils";
 import { ensureBox2DReady, resetPhysicsWorld } from "@/lib/physicsWorld";
 import {
   runTick,
@@ -3972,11 +3972,14 @@ const selectedObj = objects.find((o)=>o.id === selectedId) || null;
             // Child: result is WORLD position. Convert to LOCAL (relative to parent).
             const worldX = snapVal((e.clientX - canvasT.x) / canvasT.z - dragStartOffset.current.x);
             const worldY = snapVal((e.clientY - canvasT.y) / canvasT.z - dragStartOffset.current.y);
+            // v2.0.2 ORBIT: local = R(−parentRot)·(world − parentWorld) —
+            // anak kekal di bawah kursor walaupun parent sedang berputar.
+            const lw = childLocalFromWorld(worldX, worldY, st._parentX || 0, st._parentY || 0, st._parentRot || 0);
             if (objTFrameId.current) cancelAnimationFrame(objTFrameId.current);
             objTFrameId.current = requestAnimationFrame(() => {
               updateTransform({
-                x: worldX - (st._parentX || 0),
-                y: worldY - (st._parentY || 0),
+                x: lw.x,
+                y: lw.y,
               });
             });
           } else {
@@ -4079,6 +4082,8 @@ const selectedObj = objects.find((o)=>o.id === selectedId) || null;
             const radPos = ((st._worldRot ?? st.rot) * Math.PI) / 180;
             const wdx = dcx * Math.cos(radPos) - dcy * Math.sin(radPos);
             const wdy = dcx * Math.sin(radPos) + dcy * Math.cos(radPos);
+            // v2.0.2 ORBIT: untuk child, delta dunia → local ikut putaran parent.
+            const pdE = st._isChild ? rotateOffsetDeg(wdx, wdy, -(st._parentRot || 0)) : { x: wdx, y: wdy };
             // Preserve sign untuk flip
             const finalSX = newSize * (st.sX < 0 ? -1 : 1);
             const finalSY = newSize * (st.sY < 0 ? -1 : 1);
@@ -4089,8 +4094,8 @@ const selectedObj = objects.find((o)=>o.id === selectedId) || null;
                 updateTransform({ sX: finalSX, sY: finalSY });
               } else {
                 updateTransform({
-                  x: st.x + wdx,
-                  y: st.y + wdy,
+                  x: st.x + pdE.x,
+                  y: st.y + pdE.y,
                   sX: finalSX,
                   sY: finalSY,
                 });
@@ -4116,6 +4121,8 @@ const selectedObj = objects.find((o)=>o.id === selectedId) || null;
             const radPos = ((st._worldRot ?? st.rot) * Math.PI) / 180;
             const wdx = dcx * Math.cos(radPos) - dcy * Math.sin(radPos);
             const wdy = dcx * Math.sin(radPos) + dcy * Math.cos(radPos);
+            // v2.0.2 ORBIT: untuk child, delta dunia → local ikut putaran parent.
+            const pdF = st._isChild ? rotateOffsetDeg(wdx, wdy, -(st._parentRot || 0)) : { x: wdx, y: wdy };
             if (objTFrameId.current) cancelAnimationFrame(objTFrameId.current);
             objTFrameId.current = requestAnimationFrame(() => {
               if (anchoredScale) {
@@ -4123,8 +4130,8 @@ const selectedObj = objects.find((o)=>o.id === selectedId) || null;
                 updateTransform({ sX: newSX, sY: newSY });
               } else {
                 updateTransform({
-                  x: st.x + wdx,
-                  y: st.y + wdy,
+                  x: st.x + pdF.x,
+                  y: st.y + pdF.y,
                   sX: newSX,
                   sY: newSY,
                 });
@@ -5456,7 +5463,11 @@ const selectedObj = objects.find((o)=>o.id === selectedId) || null;
                           if (!isVirtualInstanceId(childAnchorId) && (transformMode === "pos" || transformMode === "scale" || transformMode === "rotate")) {
                             (e.target as HTMLElement).setPointerCapture(e.pointerId);
                             isDraggingCanvasObj.current = true;
-                            dragStartTransform.current = { ...child.transform, _isChild: true, _parentX: wx - child.transform.x, _parentY: wy - child.transform.y };
+                            const pr0 = (typeof wr === 'number' && isFinite(wr) ? wr : 0) - Number(child.transform.rot || 0);
+                            const po0 = rotateOffsetDeg(child.transform.x, child.transform.y, pr0);
+                            // v2.0.2 ORBIT: simpan frame parent (world pos + rot) —
+                            // drag convert world→local guna putaran parent.
+                            dragStartTransform.current = { ...child.transform, _isChild: true, _parentX: wx - po0.x, _parentY: wy - po0.y, _parentRot: pr0 };
                             if (transformMode === "pos") {
                               dragStartOffset.current = {
                                 x: (e.clientX - canvasT.x) / canvasT.z - wx,
@@ -5472,7 +5483,11 @@ const selectedObj = objects.find((o)=>o.id === selectedId) || null;
                         if (transformMode === "pos" || transformMode === "scale" || transformMode === "rotate") {
                           (e.target as HTMLElement).setPointerCapture(e.pointerId);
                           isDraggingCanvasObj.current = true;
-                          dragStartTransform.current = { ...child.transform, _isChild: true, _parentX: wx - child.transform.x, _parentY: wy - child.transform.y };
+                          const pr0 = (typeof wr === 'number' && isFinite(wr) ? wr : 0) - Number(child.transform.rot || 0);
+                            const po0 = rotateOffsetDeg(child.transform.x, child.transform.y, pr0);
+                            // v2.0.2 ORBIT: simpan frame parent (world pos + rot) —
+                            // drag convert world→local guna putaran parent.
+                            dragStartTransform.current = { ...child.transform, _isChild: true, _parentX: wx - po0.x, _parentY: wy - po0.y, _parentRot: pr0 };
                           if (transformMode === "pos") {
                             dragStartOffset.current = {
                               x: (e.clientX - canvasT.x) / canvasT.z - wx,
@@ -5903,11 +5918,14 @@ const selectedObj = objects.find((o)=>o.id === selectedId) || null;
                           if (transformMode === "rotate") {
                             if (containerRef.current) {
                               const rect = containerRef.current.getBoundingClientRect();
+                              const prB = (typeof wr === 'number' && isFinite(wr) ? wr : 0) - Number(child.transform.rot || 0);
+                              const poB = rotateOffsetDeg(child.transform.x, child.transform.y, prB);
                               dragStartTransform.current = {
                                 ...child.transform,
                                 _isChild: true,
-                                _parentX: wx - child.transform.x,
-                                _parentY: wy - child.transform.y,
+                                _parentX: wx - poB.x,
+                                _parentY: wy - poB.y,
+                                _parentRot: prB,
                                 _worldRot: wr,
                                 _rotStartCenter: {
                                   x: rect.left + canvasT.x + wx * canvasT.z,
@@ -5920,7 +5938,11 @@ const selectedObj = objects.find((o)=>o.id === selectedId) || null;
                               return;
                             }
                           } else {
-                            dragStartTransform.current = { ...child.transform, ...handleData, _isChild: true, _parentX: wx - child.transform.x, _parentY: wy - child.transform.y, _worldRot: wr } as any;
+                            { (() => {
+                              const prC = (typeof wr === 'number' && isFinite(wr) ? wr : 0) - Number(child.transform.rot || 0);
+                              const poC = rotateOffsetDeg(child.transform.x, child.transform.y, prC);
+                              return { ...child.transform, ...handleData, _isChild: true, _parentX: wx - poC.x, _parentY: wy - poC.y, _parentRot: prC, _worldRot: wr } as any;
+                            })() }
                           }
                           dragStartOffset.current = { x: e.clientX, y: e.clientY };
                         }}

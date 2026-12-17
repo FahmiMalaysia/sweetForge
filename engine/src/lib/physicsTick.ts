@@ -27,6 +27,7 @@
 
 import type { RunState } from "./useScriptRunner";
 import { aabbBounds } from "./collisionMath";
+import { composeChildWorld } from "./childUtils";
 import { stepPhysicsWorld, isPlanckOwned } from "./physicsWorld";
 
 export type { PhysicsContact } from "./physicsWorld";
@@ -173,16 +174,17 @@ export function applyVelRecursive(
  * SCENE COMPOSITION (WORLD-SPACE PHYSICS): setiap objek di-stamp dengan
  * offset world parent-chain nya — _pwx/_pwy/_pwrot (parent world x/y/rot,
  * TANPA transform objek itu sendiri). Renderer (flattenWithWorldTransform)
- * letak anak di world = parentPos + local; Box2D adapter (physicsWorld.ts)
- * guna stamp ni supaya body dicipta/di-simulate/di-write-back dalam ruang
- * WORLD yang sama — kalau tak, rigidbody dalam Scene Sub yang di-embed ke
- * Scene Main berfizik di koordinat lokal sementara renderer lukis di
- * anchor+offset (objek nampak jatuh tembus lantai / bertindih antara
- * instance). Root objects: offset 0 → tingkah laku lama tak berubah.
+ * letak anak di world = parentPos + R(parentRot)·local (v2.0.2 ORBIT);
+ * Box2D adapter (physicsWorld.ts) guna stamp ni supaya body dicipta/
+ * di-simulate/di-write-back dalam ruang WORLD yang sama — kalau tak,
+ * rigidbody dalam Scene Sub yang di-embed ke Scene Main berfizik di
+ * koordinat lokal sementara renderer lukis di anchor+offset (objek nampak
+ * jatuh tembus lantai / bertindih antara instance). Root objects: offset
+ * 0 → tingkah laku lama tak berubah.
  *
- * NOTE: rot parent di-ADD (bukan rotate position anak keliling parent) —
- * MENGIKUT renderer semantics flattenWithWorldTransform (worldRot =
- * parentRot + rot, posisi tak di-rotate).
+ * NOTE (v2.0.2): posisi anak di-PUTAR keliling pivot parent mengikut rotasi
+ * parent (orbit) — konsisten dengan flattenWithWorldTransform. worldRot
+ * kekal aditif (parentRot + rot).
  */
 export function flattenForCollision(objs: any[]): any[] {
   const result: any[] = [];
@@ -193,10 +195,19 @@ export function flattenForCollision(objs: any[]): any[] {
       (o as any)._pwrot = prot;
       result.push(o);
       if (o.children && o.children.length > 0) {
+        // v2.0.2 ORBIT: world pos objek ini = parent + R(parentRot)·local —
+        // sama formula dengan renderer. Anak seterusnya mewarisi frame ini.
+        const w = composeChildWorld(
+          px,
+          py,
+          prot,
+          Number(o.transform?.x || 0),
+          Number(o.transform?.y || 0),
+        );
         traverse(
           o.children,
-          px + Number(o.transform?.x || 0),
-          py + Number(o.transform?.y || 0),
+          w.x,
+          w.y,
           prot + Number(o.transform?.rot || 0),
         );
       }
@@ -256,8 +267,16 @@ export function updateCamera(runState: any, nextObjects: any[], dt: number, time
       // in 60 Hz bursts while the sprite moved smoothly on 120 Hz screens,
       // which reads as a 1-2 px relative wobble between player and world.
       const rt = (targetObj as any)._renderT || targetObj.transform;
-      const targetX = Number(rt.x || 0) + Number((targetObj as any)._pwx || 0) - (cam.offsetX || 0);
-      const targetY = Number(rt.y || 0) + Number((targetObj as any)._pwy || 0) - (cam.offsetY || 0);
+      // v2.0.2 ORBIT: world = parent + R(parentRot)·local — sama dengan renderer.
+      const tw = composeChildWorld(
+        Number((targetObj as any)._pwx || 0),
+        Number((targetObj as any)._pwy || 0),
+        Number((targetObj as any)._pwrot || 0),
+        Number(rt.x || 0),
+        Number(rt.y || 0),
+      );
+      const targetX = tw.x - (cam.offsetX || 0);
+      const targetY = tw.y - (cam.offsetY || 0);
       const dz = cam.deadzone || 0;
       const dx = targetX - cam.x;
       const dy = targetY - cam.y;
