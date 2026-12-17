@@ -1,0 +1,14 @@
+{
+  "format": "applet-engine-game-i18n",
+  "version": 1,
+  "locale": "ms-MY",
+  "name": "Bahasa Melayu",
+  "direction": "ltr",
+  "strings": {
+    "menu.play": "Main",
+    "menu.settings": "Tetapan",
+    "menu.quit": "Keluar",
+    "hud.coins": "Syiling: {count}",
+    "error.connection": "Sambungan gagal. Cuba lagi."
+  }
+}

@@ -1,0 +1,13 @@
+{
+  "format": "applet-engine-editor-i18n",
+  "version": 1,
+  "locale": "id",
+  "name": "Bahasa Indonesia",
+  "strings": {
+    "common.save": "Simpan",
+    "common.close": "Tutup",
+    "common.cancel": "Batal",
+    "game_settings.title": "Pengaturan Game",
+    "game_settings.saved": "Pengaturan disimpan!"
+  }
+}

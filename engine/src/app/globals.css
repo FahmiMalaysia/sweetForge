@@ -1,0 +1,135 @@
+@import "tailwindcss";
+
+/* ===========================================================================
+   Android WebView / APK text-rendering fixes
+   ===========================================================================
+   Gejala: bila convert ke APK, line nombor di CodeEditor jadi rapat (space Y
+   hilang). Bukan masalah Java — ini Android WebView quirk:
+
+   1. WebView auto-resize text on orientation change / zoom (text-size-adjust).
+      Fix: lock text-size-adjust: 100% on html/body so WebView tak auto-resize.
+   2. Default line-height calculation berbeza antara Chromium desktop vs
+      Android WebView (especially bila font fallback berlaku).
+      Fix: explicit line-height: 1.5 on body sebagai fallback selamat.
+   3. Beberapa font web (Menlo, Monaco) tak ada pada Android — perlu fallback
+      ke 'Droid Sans Mono' / 'Roboto Mono' / generic 'monospace'.
+   =========================================================================== */
+
+html, body {
+  -webkit-text-size-adjust: 100%;
+  -moz-text-size-adjust: 100%;
+  text-size-adjust: 100%;
+  /* Lock base line-height — beberapa Android WebView versi lama guna
+     "normal" (computed ~1.2) yang menyebabkan baris terlalu rapat. */
+  line-height: 1.5;
+  /* Prevent Android WebView "accessibility" auto-upscaling on font size. */
+  -webkit-font-smoothing: antialiased;
+  text-rendering: optimizeLegibility;
+}
+
+/* Force semua monospace elements guna line-height yang konsisten.
+   CodeEditor set lineHeight inline (fontSize * 1.5px), tapi ini sebagai
+   second-line defense bila inline style overridden. */
+textarea, pre, code, .monospace {
+  -webkit-text-size-adjust: 100%;
+  text-size-adjust: 100%;
+}
+
+/* Disable Android's "double-tap zoom" yang boleh mess up layout. */
+* {
+  -webkit-tap-highlight-color: transparent;
+}
+
+/* ===========================================================================
+   Android 13 / ColorOS caret-position fix for code editor
+   ===========================================================================
+   SYMPTOM: Cursor "|" dalam CodeEditor jadi salah posisi pada Android 13
+   (esp. Oppo/ColorOS 13). Pada web (desktop Chrome) dan Z.ai web preview,
+   cursor betul. Bila bungkus sebagai APK, cursor ~40px ke kiri dari text.
+
+   ROOT CAUSE: Chromium bug 41346641 — Android WebView mengira caret position
+   menggunakan code path berbeza dari text-glyph position bila <textarea>
+   ada asymmetric horizontal padding. Fix utama ada di CodeEditor.tsx
+   (kedua-dua <pre> dan <textarea> sekarang ada padding-left: 40px yang sama).
+
+   CSS rules di bawah adalah DEFENSE-IN-DEPTH untuk Android WebView quirks
+   lain yang boleh affect caret alignment:
+
+   1. font-variant-ligatures: none — disable ligatures (==, =>, !=) yang
+      shift character widths dan misalign caret pada baris berikutnya.
+   2. font-feature-settings: "liga" 0, "calt" 0 — same, higher specificity.
+   3. -webkit-user-modify: read-write — explicitly tells WebView this is
+      editable, avoiding some IME composition window quirks on ColorOS.
+   4. Disable text-size-adjust on the textarea specifically.
+   5. font-kerning: none — kerning can shift glyph widths slightly on
+      Android Roboto Mono, which accumulates over a long line.
+   =========================================================================== */
+
+/* Scrollbar-hiding utility — used by the CodeEditor's outer scroll container
+   so only the user sees scroll, not native scrollbar (which steals width
+   and causes 1-2px caret drift on Android). */
+.no-scrollbar,
+.no-scrollbar::-webkit-scrollbar {
+  scrollbar-width: none !important;
+  -ms-overflow-style: none !important;
+}
+.no-scrollbar::-webkit-scrollbar {
+  display: none !important;
+}
+
+.editor-clip {
+  overflow: hidden !important;
+  overflow-x: hidden !important;
+  overflow-y: hidden !important;
+  scrollbar-width: none !important;
+  -ms-overflow-style: none !important;
+  -webkit-appearance: none !important;
+  /* Android 13 / ColorOS hardening */
+  font-variant-ligatures: none !important;
+  font-feature-settings: "liga" 0, "calt" 0 !important;
+  font-kerning: none !important;
+  -webkit-user-modify: read-write !important;
+}
+.editor-clip::-webkit-scrollbar {
+  display: none !important;
+}
+
+/* Line-numbers column inside CodeEditor — sticky on left so it stays
+   visible during horizontal scroll. Background must be opaque so the
+   code text doesn't show through when scrolling horizontally. */
+.editor-line-numbers {
+  -webkit-user-modify: read-only !important;
+  user-select: none !important;
+  -webkit-user-select: none !important;
+}
+
+/* Prevent horizontal overflow glitch bila long code lines extend past viewport. */
+html, body {
+  overflow-x: hidden;
+}
+
+/* ===========================================================================
+   Editor: 0 corner radius — sharp, flat utilitarian UI
+   ===========================================================================
+   Semua editor UI elements guna border-radius: 0. No rounded corners.
+   Applied via .sharp-ui class on the editor root container.
+   EXCEPTIONS: toggle switches (.toggle-pill) and small indicator dots
+   (.dot-round) retain their original border-radius.
+   =========================================================================== */
+/* Blockscript (.blockscript-ui) dikecualikan supaya bentuk blok Scratch/Blockly
+   (bucu bulat, input pil bujur, bulatan kategori) dipaparkan 100% asli. */
+.sharp-ui,
+.sharp-ui *:not(.blockscript-ui):not(.blockscript-ui *) {
+  border-radius: 0 !important;
+}
+/* Toggle switches keep their pill shape */
+.sharp-ui .toggle-pill {
+  border-radius: 9999px !important;
+}
+.sharp-ui .toggle-pill .toggle-thumb {
+  border-radius: 9999px !important;
+}
+/* Small indicator dots keep their circle shape */
+.sharp-ui .dot-round {
+  border-radius: 9999px !important;
+}

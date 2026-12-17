@@ -1,0 +1,2272 @@
+/*
+ * Standalone browser runtime for `.aegame.json` packages.
+ *
+ * It intentionally has no Next.js, React, IndexedDB or editor dependency. The
+ * web-export route bundles this file with esbuild into `game-runtime.js`.
+ */
+import { parseGamePackage, type GamePackage } from "@/lib/gamePackage";
+import { normalizeGameLocalization, resolveInitialGameLocale, translateGameText } from "@/lib/gameI18n";
+import { instantiateRuntimeScene, resolveRuntimeSceneReference } from "@/lib/runtimeSceneController";
+import type { RuntimeSceneSnapshot } from "@/lib/runtimeBootstrap";
+import { execBuiltinCall } from "@/lib/scriptEngine";
+import { type BytecodeYield } from "@/lib/bytecode";
+import { flattenForCollision, resolveCollisions, applyVelRecursive, updateCamera } from "@/lib/physicsTick";
+import { syncAnchorsToRuntime, computeVisibleRegionSimple, type VisibleRegion } from "@/lib/anchorUtils";
+import { flattenWithWorldTransform, computeParallaxFactors } from "@/lib/childUtils";
+
+/**
+ * PHASE-1 PR2 — single source of truth for event dispatch + state factory.
+ * `entry.ts` now delegates state init, event dispatch, scene transition,
+ * and bytecode-yield resumption to the same functions in `@/lib/runtime-core`
+ * that the future editor wiring (`GameEngineApp`) will use. After PR2 is
+ * fully landed, no two implementations of "how does an event fire" exist —
+ * `RuntimeCore` and its companion functions are the only game-loop
+ * implementation.
+ */
+import {
+  createInitialState,
+  executeEventDispatch,
+  getOrCompileProgram,
+  applyPendingScene as coreApplyPendingScene,
+  resumeScriptTasks,
+  type RuntimeServices,
+  type CachedProgram,
+} from "@/lib/runtime-core";
+
+interface Velocity {
+  id: string;
+  vx: number;
+  vy: number;
+  vrot?: number;
+}
+
+/**
+ * PHASE-1 PR2: `StandaloneState` is structurally identical to
+ * `RuntimeState` from `@/lib/runtime-core`. We keep the alias for
+ * legacy-local readability — the type is owned by the kernel and
+ * any divergence will surface in tests.
+ */
+interface StandaloneState {
+  scenes: RuntimeSceneSnapshot[];
+  activeSceneId: string;
+  objects: any[];
+  globals: Record<string, any>;
+  locals: Record<string, Record<string, any>>;
+  velocities: Velocity[];
+  camera: any;
+  // FIX: cameraShake is at the TOP LEVEL (sibling to camera), NOT nested.
+  // The updateCamera function in physicsTick.ts reads runState.cameraShake.
+  cameraShake: { intensity: number; until: number };
+  globalRAM: Record<string, any>;
+  localization: any;
+  activeLocale: string;
+  storagePrefix: string;
+  pendingSceneRef: string | null;
+  running: boolean;
+  paused: boolean;
+  keyboard: Record<string, boolean>;
+  // FIX (CRITICAL): Shared state for typewriter animation, stream queue,
+  // created object tracking, and error reporting. Must persist across
+  // executeEvent calls — previously these were created fresh per call,
+  // so state was lost + never processed.
+  typewriters: Record<string, any>;
+  debugVars: Record<string, any>;
+  streamSceneQueue: any[];
+  streamCompleted: any[];
+  loadingProgress: Record<string, number>;
+  createdIds: string[];
+  runtimeErrors: string[];
+  // FIX: Object + sound name lists for error suggestions (same as editor).
+  allObjectNames: string[];
+  allSoundNames: string[];
+}
+
+const packageGlobal = "__APPLET_GAME_PACKAGE__";
+
+function byId(objects: any[], id: string): any | null {
+  for (const object of objects || []) {
+    if (object.id === id) return object;
+    const child = byId(object.children || [], id);
+    if (child) return child;
+  }
+  return null;
+}
+
+function walk(objects: any[], callback: (object: any, parent: any | null) => void, parent: any | null = null) {
+  for (const object of objects || []) {
+    callback(object, parent);
+    walk(object.children || [], callback, object);
+  }
+}
+
+function flatten(objects: any[]): any[] {
+  const result: any[] = [];
+  walk(objects, (object) => result.push(object));
+  return result;
+}
+
+function removeDestroyed(objects: any[]): any[] {
+  return (objects || [])
+    .filter((object) => !object._destroyed)
+    .map((object) => ({ ...object, children: removeDestroyed(object.children || []) }));
+}
+
+function genUniqueId(prefix: string): string {
+  return `${prefix}_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
+}
+
+function normalizeKey(key: string) {
+  const value = String(key || "").toLowerCase();
+  const aliases: Record<string, string> = {
+    " ": "space",
+    spacebar: "space",
+    arrowleft: "left",
+    arrowright: "right",
+    arrowup: "up",
+    arrowdown: "down",
+    escape: "esc",
+  };
+  return (aliases[value] || value).replace(/[^a-z0-9_]/g, "_");
+}
+
+function rgbWithOpacity(color: string | undefined, opacity: number) {
+  if (!color || opacity >= 1) return color || "transparent";
+  if (/^#[0-9a-f]{6}$/i.test(color)) {
+    const hex = color.slice(1);
+    return `rgba(${parseInt(hex.slice(0, 2), 16)}, ${parseInt(hex.slice(2, 4), 16)}, ${parseInt(hex.slice(4, 6), 16)}, ${opacity})`;
+  }
+  return color;
+}
+
+export class StandaloneGame {
+  private readonly pkg: GamePackage;
+  private readonly root: HTMLElement;
+  private readonly stage: HTMLElement;
+  private readonly worldLayer: HTMLElement;
+  private readonly controlLayer: HTMLElement;
+  private readonly messages: HTMLElement;
+  private readonly logicalSize: { w: number; h: number };
+  /** FIX (GAME SETTINGS): Display mode from gameSettings — "cover" or "fit". */
+  private readonly displayMode: "cover" | "fit";
+  /** FIX (RUNTIME VIEWPORT): Tracked device size used for accurate anchor
+   *  visible-region math. Mirrors the editor's getRunViewportSize() pattern —
+   *  reads root.clientWidth/clientHeight (which respects CSS rotation on #app)
+   *  and falls back to visualViewport / window.innerWidth for the case where
+   *  the root has no layout yet (e.g. very first frame before mount).
+   *
+   *  This is the root cause of the "anchor / pos anchor inconsistent" bug:
+   *  the runtime previously read window.innerWidth/innerHeight directly, which
+   *  on mobile includes the URL-bar space and does NOT reflect the actual
+   *  visible stage. The editor uses visualViewport + ResizeObserver; the
+   *  runtime now does the same so anchored/UI objects land at the right
+   *  screen position regardless of fullscreen state, orientation, or
+   *  CSS rotation fallback for landscape. */
+  private deviceSize: { w: number; h: number };
+  private resizeObserver: ResizeObserver | null = null;
+  private readonly programCache = new Map<string, CachedProgram>();
+  private readonly audio = new Map<string, HTMLAudioElement[]>();
+  private readonly scriptTasks: BytecodeYield[] = [];
+  private state: StandaloneState;
+  /**
+   * PHASE-1 PR2: host-side `RuntimeServices` that the shared kernel uses
+   * for log/audio/locale/frame routing. Built in constructor; only
+   * `entry.ts` knows about the DOM/audio map; the kernel doesn't.
+   */
+  private services!: RuntimeServices;
+  private frame = 0;
+  private lastTime = 0;
+  private lastFrameTime = 0;
+  private transitioning = false;
+  // FIX (TOUCH): Track active pointers at class level so both per-wrap
+  // pointerdown handlers (in render) and window pointermove/up handlers
+  // (in bindInput) can access the same map.
+  // FIX (TOUCH MOVE PARITY): Now stores the target object id captured by
+  // per-wrap pointerdown so that pointermove (in processPointerMove) can
+  // also dispatch event_obj_touch with touchType="move" — the editor's
+  // RunPreview.tsx:1016-1025 does this per-wrapper via React onPointerMove.
+  private activePointers = new Map<number, { x: number; y: number; targetObjectId?: string | null }>();
+  // FIX (COLLISION EXIT PER-OBJECT): Previously a Set<string> (keys only).
+  // We couldn't reconstruct "which two objects just separated" for the
+  // exit event, so event_collision_exit was BROADCAST (no target, no
+  // collision globals) — scripts couldn't tell who exited.
+  // Now a Map<key, contact> so we can fire per-object exit events
+  // with proper _collisionName / _collisionSelfId / _collisionNormalX
+  // globals, matching the editor's GameEngineApp.tsx:2793-2796 pattern.
+  private contactKeys = new Map<string, any>();
+  // FIX (FONT REGISTRATION): Register imported fonts via the FontFace API
+  // on startup so text components using custom fontFamily render correctly.
+  // The editor uses useFontRegistration.ts hook (FontFace → document.fonts.add);
+  // the runtime previously skipped this entirely, so custom fonts silently
+  // fell back to sans-serif in Play mode while appearing correct in editor
+  // preview.
+  private registeredFonts = new Set<string>();
+  // FIX: Anchor runtime map — tracks original sizes for stretch↔non-stretch
+  // anchor switches. Required by syncAnchorsToRuntime.
+  private anchorMap: Map<string, any> | null = null;
+  /** Active scroll drag (drag-to-scroll on a scroll container). */
+  private scrollDrag: { object: any; startWX: number; startWY: number; startScrollX: number; startScrollY: number } | null = null;
+
+  /** FIX (UV TILE): Cache for image natural dimensions, so tiled sprites
+   *  measure intrinsic size once (matching editor TiledSprite.tsx).
+   *  Key = assetUrl, Value = { w, h } in pixels. */
+  private readonly tileSizeCache = new Map<string, { w: number; h: number }>();
+
+  /**
+   * FIX (UV TILE): Measure the natural width/height of an image asset.
+   * Returns the cached size if already measured, otherwise falls back to
+   * DEFAULT_TILE_SIZE (64px) while triggering an async measurement that
+   * will update the cache and re-render on next frame.
+   */
+  private measureTileSize(url: string, height = false): number {
+    const DEFAULT_TILE_SIZE = 64;
+    const cached = this.tileSizeCache.get(url);
+    if (cached) return height ? cached.h : cached.w;
+    // Trigger async measurement — result will be available on next render.
+    if (!this.tileSizeCache.has(url)) {
+      // Mark as "measuring" to avoid duplicate Image objects.
+      this.tileSizeCache.set(url, { w: DEFAULT_TILE_SIZE, h: DEFAULT_TILE_SIZE });
+      const img = new Image();
+      img.onload = () => {
+        if (img.naturalWidth && img.naturalHeight) {
+          this.tileSizeCache.set(url, { w: img.naturalWidth, h: img.naturalHeight });
+        }
+      };
+      img.src = url;
+    }
+    const entry = this.tileSizeCache.get(url)!;
+    return height ? entry.h : entry.w;
+  }
+
+  constructor(pkg: GamePackage, root: HTMLElement) {
+    this.pkg = pkg;
+    this.root = root;
+    const project = pkg.project;
+    const settings = project.gameSettings || {};
+    // FIX (GAME SETTINGS): Use orientation from gameSettings instead of
+    // resolutionMode. The gameSettings.orientation is the AUTHORITATIVE
+    // setting that the user configured in Game Settings modal.
+    // resolutionMode is a legacy editor-only setting.
+    const orientation = settings.orientation || project.resolutionMode || "landscape";
+    this.logicalSize = orientation === "portrait" ? { w: 720, h: 1280 } : { w: 1280, h: 720 };
+    // FIX (GAME SETTINGS): Read displayMode from gameSettings.
+    // "cover" = fill entire screen (crop), "fit" = contain with letterbox.
+    this.displayMode = settings.displayMode === "fit" ? "fit" : "cover";
+    this.stage = document.createElement("div");
+    this.stage.className = "applet-stage";
+    // FIX (CRITICAL): position:absolute is REQUIRED so that left:50% + top:50%
+    // (set in updateScale) actually work. Without it, the stage defaults to
+    // position:static — left/top are ignored, translate(-50%,-50%) shifts it
+    // off-screen, and only the bottom-right corner is visible.
+    this.stage.style.position = "absolute";
+    this.stage.style.width = `${this.logicalSize.w}px`;
+    this.stage.style.height = `${this.logicalSize.h}px`;
+    // FIX (TOUCHSCREEN): Critical for mobile touch support.
+    // - touch-action: none → prevents browser from intercepting touch for
+    //   scroll/zoom/pinch. Without this, pointer events fire but browser
+    //   also scrolls the page, making the game unplayable on mobile.
+    // - user-select: none → prevents text selection on long press.
+    // - webkitUserSelect: none → Safari iOS.
+    // - WebkitTouchCallout: none → Safari iOS long-press menu.
+    this.stage.style.touchAction = "none";
+    this.stage.style.userSelect = "none";
+    (this.stage.style as any).webkitUserSelect = "none";
+    (this.stage.style as any).webkitTouchCallout = "none";
+    this.stage.style.pointerEvents = "auto";
+    this.worldLayer = document.createElement("div");
+    this.worldLayer.className = "applet-world";
+    this.worldLayer.style.position = "absolute";
+    this.worldLayer.style.inset = "0";
+    this.worldLayer.style.pointerEvents = "none"; // world layer doesn't capture — stage does
+    this.controlLayer = document.createElement("div");
+    this.controlLayer.className = "applet-controls";
+    this.controlLayer.style.position = "absolute";
+    this.controlLayer.style.inset = "0";
+    this.controlLayer.style.pointerEvents = "none";
+    this.stage.append(this.worldLayer, this.controlLayer);
+    this.root.appendChild(this.stage);
+    this.messages = document.createElement("div");
+    this.messages.className = "applet-message";
+    // FIX: Style the message overlay so say()/print() output is VISIBLE.
+    // Previously this div had no styling → messages were invisible.
+    // This matches the editor's debug console behavior where say() shows
+    // a visible message at the top of the game screen.
+    this.messages.style.cssText = `
+      position: absolute;
+      top: 10px;
+      left: 50%;
+      transform: translateX(-50%);
+      background: rgba(0, 0, 0, 0.85);
+      color: #fecaca;
+      padding: 6px 14px;
+      border-radius: 4px;
+      font-family: monospace;
+      font-size: 14px;
+      z-index: 1000;
+      pointer-events: none;
+      max-width: 80%;
+      text-align: center;
+      white-space: pre-wrap;
+      word-break: break-word;
+      transition: opacity 0.3s;
+    `;
+    this.root.appendChild(this.messages);
+
+    // PHASE-1 PR2: build game state through the shared kernel. With this,
+    // the editor's `GameEngineApp` (next PR — PR3) will use the same
+    // `createInitialState` and `state` schema, so exported games and the
+    // editor preview are guaranteed to start with byte-identical state shape.
+    this.state = createInitialState(
+      pkg as any,
+      { log: (msg, level) => this.log(msg, level === "error" ? "error" : "log") } as any,
+      typeof navigator !== "undefined" && navigator.language ? navigator.language : ""
+    );
+    // PHASE-1 PR2: declare the host `RuntimeServices` for the shared
+    // event-dispatch / scene-transition functions in `@/lib/runtime-core`.
+    // Each callback routes through the same host methods StandaloneGame
+    // already used; the kernel doesn't see the DOM, only the host does.
+    this.services = {
+      log: (msg, lvl) => this.log(msg, lvl === "error" ? "error" : "log"),
+      playSound: (id, vol) => this.playSound(id, vol),
+      stopSound: (id) => this.stopSound(id),
+      pauseSound: (id) => this.audio.get(id)?.forEach((s) => s.pause()),
+      resumeSound: (id) => this.audio.get(id)?.forEach((s) => s.play().catch(() => {})),
+      setVolume: (id, vol) =>
+        this.audio.get(id)?.forEach((s) => {
+          s.volume = Math.max(0, Math.min(1, vol));
+        }),
+      loopSound: (id, loop) => this.audio.get(id)?.forEach((s) => (s.loop = loop)),
+      setCameraShake: (intensity, duration) => {
+        // FIX: top-level cameraShake (sibling to camera) — mirror updateCamera in physicsTick.ts.
+        this.state.cameraShake = {
+          intensity: Math.max(0, Number(intensity) || 0),
+          until: performance.now() + Math.max(0, Number(duration) || 0) * 1000,
+        };
+        this.state.camera.cameraShake = this.state.cameraShake;
+      },
+      // Locale resolution — keep using shared gameI18n helper so editor
+      // and runtime agree on mapping behavior.
+      resolveSetLocale: (locale) =>
+        resolveInitialGameLocale(
+          { ...this.state.localization, localeMode: "default", defaultLocale: locale } as any,
+          locale
+        ),
+      translate: (key, fallback, variables) =>
+        translateGameText(
+          this.state.localization,
+          key,
+          this.state.activeLocale,
+          fallback,
+          variables
+        ),
+      now: () => performance.now(),
+      requestFrame: (cb) => requestAnimationFrame((t) => cb(t)),
+      cancelFrame: (id) => cancelAnimationFrame(id),
+      renderTick: () => this.render(),
+    };
+    this.deviceSize = this.measureDeviceSize();
+    this.setupJoysticks();
+    // FIX (FONT REGISTRATION): Register all project font assets so text
+    // components using custom fontFamily render correctly. Mirrors the
+    // editor's useFontRegistration.ts hook — without this, custom fonts
+    // silently fall back to sans-serif in Play mode.
+    this.registerProjectFonts();
+  }
+
+  /**
+   * FIX (FONT REGISTRATION): Walk project.fonts + project.assets and register
+   * each font with the FontFace API. We accept BOTH shapes:
+   *   - project.fonts: [{ id, family, url }] (legacy)
+   *   - project.assets filtered to font mime: [{ id, name, url }]
+   * The editor's useFontRegistration.ts uses project.fonts only; we accept
+   * assets too because the zip's package.json preserves assets but might
+   * drop empty project.fonts on schema migration.
+   */
+  private registerProjectFonts() {
+    if (typeof window === "undefined" || typeof (window as any).FontFace === "undefined") return;
+    const project: any = (this.pkg as any).project || {};
+    const fontList: Array<{ family?: string; name?: string; url?: string; id?: string }> = [];
+    if (Array.isArray(project.fonts)) {
+      for (const f of project.fonts) fontList.push({ family: f.family, name: f.name, url: f.url, id: f.id });
+    }
+    if (Array.isArray(project.assets)) {
+      for (const a of project.assets) {
+        const url = String(a.url || "");
+        // Detect font data URLs / font mime entries.
+        if (a.mime && /font\/(ttf|otf|woff2?|sfnt)/.test(String(a.mime))) {
+          fontList.push({ family: a.family || a.name, name: a.name, url: a.url, id: a.id });
+        } else if (url.startsWith("data:font/") || url.startsWith("data:application/font")) {
+          fontList.push({ family: a.family || a.name, name: a.name, url: a.url, id: a.id });
+        }
+      }
+    }
+    for (const font of fontList) {
+      const family = String(font.family || font.name || "").trim();
+      const url = String(font.url || "").trim();
+      if (!family || !url || this.registeredFonts.has(family)) continue;
+      this.registeredFonts.add(family);
+      try {
+        const face = new (window as any).FontFace(family, `url(${url})`);
+        face.load()
+          .then(() => { (document as any).fonts.add(face); })
+          .catch((err: any) => {
+            this.registeredFonts.delete(family);
+            // Silent fallback to sans-serif — don't break the game.
+          });
+      } catch {
+        this.registeredFonts.delete(family);
+      }
+    }
+  }
+
+  /**
+   * FIX (RUNTIME VIEWPORT): Measure the actual visible device area, mirroring
+   * the editor's getRunViewportSize() pattern.
+   *
+   * Priority:
+   *   1. this.root.clientWidth/clientHeight — the #app element's layout box.
+   *      This respects CSS rotation (when #app is rotated 90deg for landscape
+   *      fallback, clientWidth/clientHeight return the ROTATED layout
+   *      dimensions, e.g. 800x400 in a 400x800 portrait viewport — exactly
+   *      what we want for a landscape game's scale calculation).
+   *   2. window.visualViewport.width/height — accurate on mobile, excludes URL
+   *      bar / dynamic toolbar space (better than innerHeight which includes
+   *      it). Used as a fallback before #app has a layout.
+   *   3. document.documentElement.clientWidth/clientHeight — desktop fallback
+   *      when visualViewport is unavailable.
+   *   4. window.innerWidth/innerHeight — last resort.
+   *
+   * Why not just window.innerWidth/innerHeight? On mobile Chrome, when the
+   * page is scrolled or the URL bar is visible, innerHeight includes the
+   * URL bar's height. The runtime's stage was scaled assuming that height
+   * was playable area, which made the stage slightly too tall → anchored
+   * UI objects (e.g. "br" buttons) landed a few pixels off the actual
+   * visible bottom edge. Using visualViewport (or root dimensions when
+   * available) eliminates this drift.
+   */
+  private measureDeviceSize(): { w: number; h: number } {
+    try {
+      const rw = this.root?.clientWidth;
+      const rh = this.root?.clientHeight;
+      if (rw && rh && rw > 0 && rh > 0) {
+        return { w: rw, h: rh };
+      }
+    } catch {}
+    if (typeof window === "undefined") {
+      return { w: this.logicalSize.w, h: this.logicalSize.h };
+    }
+    const vv = (window as any).visualViewport;
+    if (vv && typeof vv.width === "number" && typeof vv.height === "number"
+        && vv.width > 0 && vv.height > 0) {
+      return { w: vv.width, h: vv.height };
+    }
+    const de = document.documentElement;
+    if (de && de.clientWidth > 0 && de.clientHeight > 0) {
+      return { w: de.clientWidth, h: de.clientHeight };
+    }
+    return { w: window.innerWidth, h: window.innerHeight };
+  }
+
+  start() {
+    this.bindInput();
+    this.resize();
+    // FIX (RUNTIME VIEWPORT): Mirror the editor's listener set so the
+    // runtime's resize() fires on every event that can change the visible
+    // area: window resize, visualViewport (mobile URL bar / fullscreen),
+    // orientation change (device rotation / orientation lock), and
+    // fullscreenchange (entering/exiting fullscreen). Plus a ResizeObserver
+    // on the root element catches changes that don't fire window resize
+    // (e.g. CSS rotation of #app by the player shell on portrait mobile).
+    window.addEventListener("resize", this.onViewportChange);
+    window.addEventListener("orientationchange", this.onViewportChange);
+    document.addEventListener("fullscreenchange", this.onViewportChange);
+    document.addEventListener("webkitfullscreenchange", this.onViewportChange as any);
+    // FIX (VISIBILITYCHANGE): Editor's GameEngineApp.tsx:961 listens for
+    // visibilitychange to re-measure the viewport (the wrapper size can
+    // change between backgrounded and foregrounded states, especially on
+    // mobile where the URL bar visibility flips). Without this listener,
+    // the runtime's deviceSize could be stale after tab refocus.
+    document.addEventListener("visibilitychange", this.onViewportChange);
+    if ((window as any).visualViewport) {
+      (window as any).visualViewport.addEventListener("resize", this.onViewportChange);
+      (window as any).visualViewport.addEventListener("scroll", this.onViewportChange);
+    }
+    try {
+      if (typeof ResizeObserver !== "undefined" && this.root) {
+        this.resizeObserver = new ResizeObserver(() => this.onViewportChange());
+        this.resizeObserver.observe(this.root);
+        // Also observe document.body in case #app is sized by viewport units
+        // that change without firing resize on #app itself.
+        if (document.body) this.resizeObserver.observe(document.body);
+      }
+    } catch {}
+    this.executeEvent("__init__");
+    this.executeEvent("event_run");
+    this.executeEvent("event_load");
+    this.executeEvent("event_scene_enter");
+    // FIX (DOUBLE-APPLY ANCHOR): Bake anchor offsets into transform.x/y BEFORE
+    // the first render. This matches the editor's RunPreview approach —
+    // syncAnchorsToRuntime modifies transform.x/y in-place to hold the
+    // DISPLAY position, then render() uses the raw transform directly.
+    //
+    // Previously, render() was called BEFORE the first tick (where
+    // syncAnchorsToRuntime runs), so the first frame would call applyAnchor
+    // on the AUTHOR transform to compute the display position — and then
+    // subsequent ticks would ALSO call applyAnchor, double-applying the
+    // offset. The result: UI / anchored objects jumped to the wrong
+    // position the moment a tick ran. This is the root cause of the
+    // "UI tick di properties tak work" bug — ticking UI made the object
+    // teleport in Play because applyAnchor was applied twice.
+    try {
+      if (!this.anchorMap) this.anchorMap = new Map();
+      const visRegion = this.getVisibleRegion();
+      syncAnchorsToRuntime(this.state.objects, visRegion, this.logicalSize, this.anchorMap);
+    } catch (err) {
+      // Best-effort — don't let it kill the boot.
+    }
+    this.render();
+    this.lastTime = performance.now();
+    this.frame = requestAnimationFrame((time) => this.tick(time));
+    // FIX (SPLASH SCREEN): Dispatch event so the splash overlay knows
+    // the runtime is ready and can fade out.
+    try { window.dispatchEvent(new CustomEvent("applet:ready")); } catch {}
+  }
+
+  // FIX (RUNTIME VIEWPORT): Bound arrow fn so we can add/remove the same
+  // reference. Re-measures the device size, recomputes the stage scale, and
+  // lets the next tick re-bake anchors using the new visible region.
+  private onViewportChange = () => {
+    this.deviceSize = this.measureDeviceSize();
+    this.resize();
+  };
+
+  stop() {
+    this.state.running = false;
+    cancelAnimationFrame(this.frame);
+    this.executeEvent("event_stop");
+    for (const sounds of this.audio.values()) sounds.forEach((sound) => sound.pause());
+    this.audio.clear();
+    // FIX (RUNTIME VIEWPORT): Detach all viewport listeners so a stopped
+    // game doesn't keep resizing / holding references.
+    try {
+      window.removeEventListener("resize", this.onViewportChange);
+      window.removeEventListener("orientationchange", this.onViewportChange);
+      document.removeEventListener("fullscreenchange", this.onViewportChange);
+      document.removeEventListener("webkitfullscreenchange", this.onViewportChange as any);
+      // FIX (VISIBILITYCHANGE): Match the listener added in start().
+      document.removeEventListener("visibilitychange", this.onViewportChange);
+      if ((window as any).visualViewport) {
+        (window as any).visualViewport.removeEventListener("resize", this.onViewportChange);
+        (window as any).visualViewport.removeEventListener("scroll", this.onViewportChange);
+      }
+      if (this.resizeObserver) {
+        this.resizeObserver.disconnect();
+        this.resizeObserver = null;
+      }
+    } catch {}
+  }
+
+  /**
+   * FIX (MEDIUM): Pause/resume support — fires event_pause / event_resume.
+   * When paused, tick() skips the body (no physics, no scripts) but keeps
+   * the RAF chain alive so resume is instant.
+   */
+  pause() {
+    if (this.state.paused) return;
+    this.state.paused = true;
+    this.executeEvent("event_pause");
+    for (const sounds of this.audio.values()) sounds.forEach((sound) => sound.pause());
+  }
+
+  resume() {
+    if (!this.state.paused) return;
+    this.state.paused = false;
+    this.executeEvent("event_resume");
+    this.lastTime = performance.now();
+  }
+
+  private resize() {
+    // FIX (RUNTIME VIEWPORT): Use the tracked deviceSize (measured from
+    // this.root.clientWidth/clientHeight when available, falling back to
+    // visualViewport / window dimensions) instead of window.innerWidth /
+    // window.innerHeight directly. This:
+    //   - Respects CSS rotation of #app (when the player shell rotates #app
+    //     90deg for landscape fallback, clientWidth/clientHeight return the
+    //     ROTATED dimensions — so a landscape game computes scale against
+    //     the rotated landscape viewport, not the raw portrait window).
+    //   - Excludes the mobile URL bar / dynamic toolbar space (visualViewport
+    //     gives the actual visible area).
+    //   - Matches the editor's getRunViewportSize() pattern so editor
+    //     preview == run preview == installed-game run (the consistency
+    //     the user was missing).
+    const dev = this.deviceSize;
+    const scaleX = dev.w / this.logicalSize.w;
+    const scaleY = dev.h / this.logicalSize.h;
+    const scale = this.displayMode === "fit"
+      ? Math.min(scaleX, scaleY)  // contain: fit inside, may have letterbox
+      : Math.max(scaleX, scaleY); // cover: fill entire screen, may crop
+    const safeScale = Math.max(0.01, scale);
+    // FIX (FIT-MODE ALIGNMENT): Editor's RunPreview.tsx:434-441 right-aligns
+    // the canvas in FIT mode (right:0; transformOrigin:100% 50%) to keep
+    // the camera notch free on mobile. Runtime previously always centered
+    // (translate(-50%,-50%)) — letterbox bars appeared on different sides
+    // between editor and Play. Now match the editor's right-aligned
+    // transformOrigin in fit mode.
+    if (this.displayMode === "fit") {
+      // Fit mode: editor right-aligns. Translate -50% VERTICALLY only.
+      // transformOrigin: 100% 50% (right-center) — matches editor's CSS.
+      this.stage.style.transformOrigin = "100% 50%";
+      this.stage.style.transform = `translateY(-50%) scale(${safeScale})`;
+      this.stage.style.left = "auto";
+      this.stage.style.right = "0";
+      this.stage.style.top = "50%";
+    } else {
+      // Cover mode: classic centering — translate -50%/-50% from center.
+      this.stage.style.transformOrigin = "center center";
+      this.stage.style.transform = `translate(-50%, -50%) scale(${safeScale})`;
+      this.stage.style.left = "50%";
+      this.stage.style.top = "50%";
+      this.stage.style.right = "auto";
+    }
+  }
+
+  /**
+   * FIX (RUNTIME VIEWPORT / ANCHOR CONSISTENCY): Compute the visible region
+   * in logical coordinates, accounting for display mode.
+   *
+   * - "fit" mode: the whole logical canvas is visible (with letterbox bars).
+   *   So the visible region == full logical region.
+   * - "cover" mode: the stage is scaled to fill the device, so one axis is
+   *   cropped. The visible region is the part of the logical canvas that
+   *   actually appears on screen. Edge-anchored UI (tl/tr/bl/br) needs this
+   *   to land at the actual screen edge, not the logical edge (which is
+   *   inside the visible area in cover mode).
+   *
+   * Previously the runtime used the full logical region in BOTH modes,
+   * which meant cover-mode anchored objects drifted inward from the screen
+   * edges when the device aspect ratio didn't match 16:9 — the
+   * "anchor / pos anchor inconsistent" bug.
+   */
+  private getVisibleRegion(): VisibleRegion {
+    return computeVisibleRegionSimple(this.displayMode, this.logicalSize, this.deviceSize);
+  }
+
+  private setupJoysticks() {
+    for (const joystick of this.pkg.project.joysticks || []) {
+      const size = Math.max(24, Number(joystick.size || 80));
+      const knobSize = Math.min(size, Math.max(12, Number(joystick.knobSize || 30)));
+      const key = String(joystick.name || joystick.id || "joy").replace(/[^a-zA-Z0-9_]/g, "_");
+      const base = document.createElement("div");
+      base.className = "applet-joystick";
+      Object.assign(base.style, {
+        position: "absolute",
+        left: `${Number(joystick.x || 0) - size / 2}px`,
+        top: `${Number(joystick.y || 0) - size / 2}px`,
+        width: `${size}px`,
+        height: `${size}px`,
+        borderRadius: "50%",
+        border: "2px solid rgba(255,255,255,.3)",
+        background: "rgba(0,0,0,.2)",
+        touchAction: "none",
+        pointerEvents: "auto",
+      });
+      const knob = document.createElement("div");
+      Object.assign(knob.style, {
+        position: "absolute",
+        left: `${size / 2 - knobSize / 2}px`,
+        top: `${size / 2 - knobSize / 2}px`,
+        width: `${knobSize}px`,
+        height: `${knobSize}px`,
+        borderRadius: "50%",
+        background: "rgba(255,255,255,.5)",
+        border: "1px solid rgba(255,255,255,.8)",
+        pointerEvents: "none",
+      });
+      base.appendChild(knob);
+      let active = false;
+      const publish = (event: PointerEvent, reset = false) => {
+        const rect = base.getBoundingClientRect();
+        const radius = rect.width / 2;
+        let dx = reset ? 0 : event.clientX - (rect.left + radius);
+        let dy = reset ? 0 : event.clientY - (rect.top + radius);
+        const distance = Math.hypot(dx, dy);
+        if (distance > radius) {
+          dx = (dx / distance) * radius;
+          dy = (dy / distance) * radius;
+        }
+        const x = dx / radius;
+        const y = dy / radius;
+        knob.style.transform = `translate(${dx}px, ${dy}px)`;
+        const magnitude = Math.min(1, Math.hypot(x, y));
+        const angle = magnitude ? Math.atan2(y, x) * 180 / Math.PI : 0;
+        for (const name of [key, String(joystick.name || key)]) {
+          this.state.globals[`joystick_${name}_x`] = x;
+          this.state.globals[`joystick_${name}_y`] = y;
+          this.state.globals[`joystick_${name}_ang`] = angle;
+          this.state.globals[`joystick_${name}_val`] = magnitude;
+        }
+        this.state.globals._lastJoystickName = key;
+        this.state.globals._lastJoystickRawName = joystick.name || key;
+        this.state.globals._lastJoystickX = x;
+        this.state.globals._lastJoystickY = y;
+        this.state.globals._lastJoystickAng = angle;
+        this.state.globals._lastJoystickVal = magnitude;
+        this.executeEvent("event_joystick", key);
+      };
+      // Window-level listeners (added when active) — these keep working
+      // even if the finger drifts outside the small joystick base div,
+      // which is the #1 cause of "joystick tak gerak on touch screen".
+      const onWinMove = (event: PointerEvent) => {
+        if (!active) return;
+        event.preventDefault();
+        publish(event);
+      };
+      const onWinUp = (event: PointerEvent) => {
+        if (!active) return;
+        event.preventDefault();
+        active = false;
+        try { base.releasePointerCapture(event.pointerId); } catch {}
+        publish(event, true);
+        window.removeEventListener("pointermove", onWinMove);
+        window.removeEventListener("pointerup", onWinUp);
+        window.removeEventListener("pointercancel", onWinUp);
+      };
+      base.addEventListener("pointerdown", (event) => {
+        // DO NOT stopPropagation — wrapper still needs event_screen_touch.
+        // Hint pointer capture (best-effort) so the browser treats this as a drag.
+        try { base.setPointerCapture(event.pointerId); } catch {}
+        active = true;
+        publish(event);
+        // Attach window listeners — authoritative move/up source.
+        const opts: AddEventListenerOptions = { passive: false };
+        window.addEventListener("pointermove", onWinMove, opts);
+        window.addEventListener("pointerup", onWinUp, opts);
+        window.addEventListener("pointercancel", onWinUp, opts);
+      });
+      // Element-level fallback (resilience only — window listeners do the real work).
+      base.addEventListener("pointermove", (event) => {
+        if (!active) return;
+        publish(event);
+      });
+      base.addEventListener("pointerup", onWinUp);
+      base.addEventListener("pointercancel", onWinUp);
+      this.controlLayer.appendChild(base);
+    }
+  }
+
+  private bindInput() {
+    // FIX (KEY STATE PARITY — event parity vs editor):
+    // The shared `scriptEngine.ts` reads keyboard state from
+    // `globals._keysDown` / `_keysPressed` / `_keysReleased`
+    // (scriptEngine.ts:1319 and keyState() at :2153; builtins at
+    // :1807-1809 + :3708-3710). The editor (GameEngineApp.tsx:2038-2065)
+    // maintains these maps AND clears `_keysPressed`/`_keysReleased` each
+    // frame (:2946-2947). The previous runtime only ever set the
+    // `keyboard[]` map + redundant `key_<name>` globals (which the engine
+    // never reads, since the `key_` prefix is intercepted at :1319),
+    // so `if g.key_w:`, `key_down("w")`, `key_pressed()`, `key_released()`
+    // ALL silently returned false in exported games, AND the keydown
+    // handler fired `event_key` on every auto-repeat tick.
+    window.addEventListener("keydown", (event) => {
+      const key = normalizeKey(event.key);
+      const g = this.state.globals;
+      // Initialise maps lazily so accidental reads before first input
+      // don't throw on `.w` access.
+      if (!g._keysDown) g._keysDown = {};
+      g._keysDown[key] = true;
+      this.state.keyboard[key] = true;
+      g[`key_${key}`] = true;
+      g._lastKeyName = key;
+      g._lastKeyRaw = event.key; // previously missing → `g.key_raw` was always "".
+      g._lastKeyType = "down";
+      // Mirror editor's `!wasDown && !e.repeat` guard so `on key("down", ...)`
+      // does not spam while the user holds a key (auto-repeat fires
+      // event_key at ~30Hz on most OSes — every frame in some browsers).
+      if (event.repeat) return;
+      if (!g._keysPressed) g._keysPressed = {};
+      g._keysPressed[key] = true;
+      this.executeEvent("event_key");
+    });
+    window.addEventListener("keyup", (event) => {
+      const key = normalizeKey(event.key);
+      const g = this.state.globals;
+      if (g._keysDown) g._keysDown[key] = false;
+      this.state.keyboard[key] = false;
+      g[`key_${key}`] = false;
+      g._lastKeyName = key;
+      g._lastKeyRaw = event.key;
+      g._lastKeyType = "up";
+      // Editor tracks edge-released keys (cleared each frame at :2947).
+      if (!g._keysReleased) g._keysReleased = {};
+      g._keysReleased[key] = true;
+      this.executeEvent("event_key");
+    });
+
+    // FIX (TOUCHSCREEN): Multi-touch support + pointer capture.
+    // Previously:
+    //   - pointermove checked `event.buttons` which is unreliable on touch
+    //     (some browsers report 0 even during active touch).
+    //   - No pointer capture → if finger swiped off stage, events stopped.
+    //   - Only one pointer tracked (last one wins).
+    //
+    // Now:
+    //   - Track ALL active pointers in a Map (multi-touch).
+    //   - setPointerCapture on pointerdown so events keep flowing even if
+    //     finger leaves stage bounds.
+    //   - pointermove fires for ANY active pointer (not just buttons check).
+    //   - Listen on window for pointerup/cancel so release always fires.
+    //
+    // FIX (PER-WRAP POINTERDOWN — no more hitTest):
+    //   Previously: single stage listener + manual hitTest AABB walk.
+    //   hitTest didn't handle UI flag, rotation, parallax, scroll, grid →
+    //   touch missed UI buttons → event_obj_touch never fired → scripts
+    //   never ran.
+    //   Now: per-wrap pointerdown handler (set up in render()) fires
+    //   event_obj_touch directly. No hitTest needed — browser's native
+    //   hit-testing respects CSS transforms, clip-paths, z-index.
+    //   The stage listener is kept for BACKGROUND clicks (clicks that
+    //   don't hit any wrap) — fires event_screen_touch only.
+
+    // handlePointerDown is called from:
+    //   1. Per-wrap pointerdown (in render) — targetObject = the clicked wrap's object
+    //   2. Stage pointerdown (background clicks) — targetObject = null
+    // It does: setPointerGlobals + activePointers tracking + event_screen_touch
+    // + (if targetObject) event_obj_touch + scroll drag setup.
+
+    const processPointerMove = (event: PointerEvent) => {
+      // Only process if THIS pointer is actively down (tracked in map).
+      if (!this.activePointers.has(event.pointerId)) return;
+      // Scroll drag takes priority over screen-touch during a drag.
+      if (this.scrollDrag) {
+        const point = this.setPointerGlobals(event, "move");
+        const dir = this.scrollDrag.object.scroll?.direction ?? "both";
+        const obj = this.scrollDrag.object;
+        if (dir !== "vertical") {
+          obj.scroll.x = this.clampScrollValue(obj, "x", this.scrollDrag.startScrollX - (point.x - this.scrollDrag.startWX));
+        }
+        if (dir !== "horizontal") {
+          obj.scroll.y = this.clampScrollValue(obj, "y", this.scrollDrag.startScrollY - (point.y - this.scrollDrag.startWY));
+        }
+        return;
+      }
+      const point = this.setPointerGlobals(event, "move");
+      // FIX (TOUCH MOVE PARITY): preserve the targetObjectId captured by
+      // the original pointerdown — overwrite-from-scratch (the previous
+      // runtime did `this.activePointers.set(event.pointerId, point)`)
+      // dropped it, so the editor-style `on obj_touch("move", ...)` could
+      // never reach its target through stage-level processPointerMove.
+      const prev = this.activePointers.get(event.pointerId);
+      this.activePointers.set(event.pointerId, { ...point, targetObjectId: prev?.targetObjectId ?? null });
+      this.executeEvent("event_screen_touch");
+      // FIX (TOUCH MOVE PARITY): Mirror editor RunPreview.tsx:1016-1025 —
+      // also fire event_obj_touch with touchType="move" (set by
+      // setPointerGlobals above to globals._lastTouchType="move") for the
+      // object that captured the pointerdown. Editor scripts written as
+      // `on obj_touch("move")` (drag / hover-aware logic) now receive
+      // events in exported games. Per-wrap stopPropagation in render()
+      // prevents double-firing when the pointer is over a wrap.
+      if (prev?.targetObjectId) {
+        const target = byId(this.state.objects, prev.targetObjectId);
+        if (target) {
+          this.executeEvent("event_obj_touch", target.name || "", prev.targetObjectId);
+        }
+      }
+    };
+
+    const processPointerUp = (event: PointerEvent) => {
+      if (!this.activePointers.has(event.pointerId)) return;
+      this.scrollDrag = null;
+      this.setPointerGlobals(event, "up");
+      this.activePointers.delete(event.pointerId);
+      this.state.globals.touch_count = this.activePointers.size;
+      try { this.stage.releasePointerCapture(event.pointerId); } catch {}
+      this.executeEvent("event_screen_touch");
+    };
+
+    // Stage pointerdown — fires for BACKGROUND clicks only.
+    // Per-wrap handlers (set up in render) call event.stopPropagation()
+    // so this only fires when the user clicks on the stage itself (not on
+    // any object). This fires event_screen_touch but NOT event_obj_touch
+    // (no object was clicked).
+    const processStagePointerDown = (event: PointerEvent) => {
+      try { this.stage.setPointerCapture(event.pointerId); } catch {}
+      const point = this.setPointerGlobals(event, "down");
+      this.activePointers.set(event.pointerId, point);
+      this.state.globals.touch_count = this.activePointers.size;
+      this.state.globals._lastPointerType = event.pointerType;
+      this.executeEvent("event_screen_touch");
+    };
+
+    this.stage.addEventListener("pointerdown", processStagePointerDown);
+    this.stage.addEventListener("pointermove", processPointerMove);
+    // FIX: Listen on window for up/cancel — ensures release fires even if
+    // finger swiped off stage bounds (common on mobile).
+    window.addEventListener("pointerup", processPointerUp);
+    window.addEventListener("pointercancel", processPointerUp);
+
+    // FIX: Prevent default touch behaviors on the whole document so the
+    // game doesn't get interrupted by browser gestures (scroll, pinch-zoom,
+    // double-tap zoom, long-press menu).
+    document.addEventListener("touchstart", (e) => e.preventDefault(), { passive: false });
+    document.addEventListener("touchmove", (e) => e.preventDefault(), { passive: false });
+    document.addEventListener("gesturestart", (e) => e.preventDefault()); // Safari iOS pinch
+    document.addEventListener("contextmenu", (e) => e.preventDefault()); // long-press menu
+  }
+
+  /**
+   * FIX (PER-WRAP POINTERDOWN): Called from render() when a per-wrap
+   * pointerdown fires. Does the full touch flow:
+   *   1. setPointerGlobals (touchdownX/Y, multi-touch tracking)
+   *   2. event_screen_touch (fires on ALL objects — "screen was touched")
+   *   3. event_obj_touch (fires on the touched object + ALL OTHER objects
+   *      that have a script with targetName matching the touched object's name)
+   *   4. Scroll drag setup if the object is a scroll container
+   *
+   * The "targetName matching" is CRITICAL for games like user's "Mario 2d"
+   * where the script lives on PARENT "Node 1" but targets CHILD "Node 1.left"
+   * by name: `on obj_touch("down", "Node 1.left")`. Previously only the
+   * touched object's own scripts fired — parent's script never fired.
+   *
+   * This matches the editor's executeScripts behavior where ALL objects'
+   * event_obj_touch handlers are invoked with the touched object's id as
+   * the target, and each handler's targetName filter decides whether to run.
+   */
+  private handlePointerDown(event: any, targetObject: any) {
+    // stopPropagation so the stage-level handler doesn't ALSO fire
+    // (which would double-fire event_screen_touch).
+    try { event.stopPropagation(); } catch {}
+    try { event.preventDefault(); } catch {}
+
+    // Capture so we get move/up even if finger leaves the wrap.
+    try { this.stage.setPointerCapture(event.pointerId); } catch {}
+
+    const point = this.setPointerGlobals(event, "down");
+    // FIX (TOUCH MOVE PARITY): remember which object received the down so
+    // pointermove can fire `event_obj_touch "move"` on that same object.
+    this.activePointers.set(event.pointerId, { ...point, targetObjectId: targetObject?.id ?? null });
+    this.state.globals.touch_count = this.activePointers.size;
+    this.state.globals._lastPointerType = event.pointerType;
+
+    // Set event target globals (so scripts can read g._eventTargetName etc.)
+    if (targetObject) {
+      this.state.globals._eventTargetName = targetObject.name || "";
+      this.state.globals._eventTargetId = targetObject.id;
+    }
+
+    // Fire event_screen_touch (fires on ALL objects — "screen was touched").
+    this.executeEvent("event_screen_touch");
+
+    // FIX (TARGETNAME MATCHING): Fire event_obj_touch on:
+    //   1. The touched object itself — pass targetName="" (empty) so ALL
+    //      scripts fire (both with + without targetName).
+    //   2. ALL OTHER objects — pass targetName=touchedName so ONLY scripts
+    //      WITH targetName matching fire. Scripts WITHOUT targetName are
+    //      skipped (they should only fire on the directly-touched object).
+    if (targetObject) {
+      // Fire on the touched object — empty targetName → all scripts fire
+      this.executeEvent("event_obj_touch", "", targetObject.id);
+      // ALSO fire on ALL OTHER objects — pass touched name as targetName so
+      // only scripts WITH targetName matching fire (scriptEngine filters).
+      const touchedName = targetObject.name || "";
+      const allFlat = flatten(this.state.objects);
+      for (const otherObj of allFlat) {
+        if (otherObj.id === targetObject.id) continue;
+        this.executeEvent("event_obj_touch", touchedName, otherObj.id);
+      }
+    }
+
+    // SCROLL drag-to-scroll: if the touched object (or an ancestor) is a
+    // scroll container with dragScroll enabled, start a scroll drag.
+    if (targetObject) {
+      const scrollObj = this.findScrollAncestor(targetObject);
+      if (scrollObj && scrollObj.scroll?.dragScroll !== false) {
+        this.scrollDrag = {
+          object: scrollObj,
+          startWX: point.x,
+          startWY: point.y,
+          startScrollX: Number(scrollObj.scroll.x || 0),
+          startScrollY: Number(scrollObj.scroll.y || 0),
+        };
+      }
+    }
+  }
+
+  /**
+   * FIX (TOUCH UP): Called from render() when a per-wrap pointerup fires.
+   * Fires event_obj_touch_up on the released object + ALL OTHER objects
+   * with targetName matching (same as handlePointerDown).
+   */
+  private handlePointerUp(event: any, targetObject: any) {
+    try { event.stopPropagation(); } catch {}
+    try { event.preventDefault(); } catch {}
+
+    // Update pointer globals (touchupX/Y)
+    this.setPointerGlobals(event, "up");
+    this.activePointers.delete(event.pointerId);
+    this.state.globals.touch_count = this.activePointers.size;
+
+    // Set event target globals
+    if (targetObject) {
+      this.state.globals._eventTargetName = targetObject.name || "";
+      this.state.globals._eventTargetId = targetObject.id;
+    }
+
+    // Fire event_screen_touch (screen-level release)
+    this.executeEvent("event_screen_touch");
+
+    // FIX (TARGETNAME MATCHING): Fire event_obj_touch_up on the released
+    // object (empty targetName → all scripts fire) + ALL OTHER objects
+    // with targetName matching (same as handlePointerDown).
+    if (targetObject) {
+      const touchedName = targetObject.name || "";
+      // FIX (TOUCH UP PARITY): Editor RunPreview.tsx:1036 fires
+      // `event_obj_touch` with touchType="up" (set via `_lastTouchType`
+      // by the setPointerGlobals(event, "up") call above), matching
+      // editor UI scripts written as `on obj_touch("up")` /
+      // `on touch("up")`. The previous runtime dispatched only the
+      // separate `event_obj_touch_up` which fires only `on touch_up:`
+      // alias (scriptEngine.ts:884-885) — not what the editor UI
+      // generates. Now we fire BOTH so:
+      //   - editor-style scripts (`on obj_touch("up", ...)`) fire
+      //   - runtime-style scripts (`on touch_up:`) keep working
+      this.executeEvent("event_obj_touch", "", targetObject.id);
+      this.executeEvent("event_obj_touch_up", "", targetObject.id);
+      const allFlat = flatten(this.state.objects);
+      for (const otherObj of allFlat) {
+        if (otherObj.id === targetObject.id) continue;
+        this.executeEvent("event_obj_touch", touchedName, otherObj.id);
+        this.executeEvent("event_obj_touch_up", touchedName, otherObj.id);
+      }
+    }
+
+    try { this.stage.releasePointerCapture(event.pointerId); } catch {}
+  }
+
+  private setPointerGlobals(event: PointerEvent, type: "down" | "move" | "up") {
+    const rect = this.stage.getBoundingClientRect();
+    const g = this.state.globals;
+    // Screen-space position (canvas-local, center origin) — matches editor.
+    const screenX = ((event.clientX - rect.left) / rect.width) * this.logicalSize.w - this.logicalSize.w / 2;
+    const screenY = ((event.clientY - rect.top) / rect.height) * this.logicalSize.h - this.logicalSize.h / 2;
+    // World-space position (camera applied).
+    const x = screenX + (this.state.camera.x || 0);
+    const y = screenY + (this.state.camera.y || 0);
+
+    const prefix = type === "down" ? "touchdown" : type === "move" ? "touchmove" : "touchup";
+
+    // MULTI-TOUCH: track EVERY active finger in g._touches keyed by
+    // pointerId. Scripts can read a SPECIFIC finger's position via
+    // g._touches[g.joy_tid].x — no more "joystick jumps to the last finger"
+    // bug. touch_id = pointerId of THIS event; touch_count = active fingers.
+    if (!g._touches || typeof g._touches !== "object") g._touches = {};
+    const pid = event.pointerId;
+    if (type === "down") {
+      g._touches[pid] = { x, y, screen_x: screenX, screen_y: screenY };
+    } else if (type === "move") {
+      if (g._touches[pid]) g._touches[pid] = { x, y, screen_x: screenX, screen_y: screenY };
+    } else if (type === "up") {
+      delete g._touches[pid];
+    }
+    // IMPORTANT: set BOTH g.touch_id (what scripts read via g.touch_id) and
+    // g._currentTouchId (a fallback). The script engine's "g.X" path returns
+    // ctx.globals[X] directly, so g.touch_id MUST be set here or the per-finger
+    // guard `g.touch_id != g.joy_tid` breaks (both undefined → false → all
+    // active joysticks follow every move event).
+    g.touch_id = pid;
+    g._currentTouchId = pid;
+    g.touch_count = Object.keys(g._touches).length;
+
+    // FIX (TOUCH GLOBALS MISSING): the export runtime only set a handful of
+    // touch globals, so scripts reading g.touchdown_x / g.touchdelta_x (as
+    // documented in the Scripting Guide) always got 0/undefined in exported
+    // games. Now the full set matches the editor's updateTouchGlobals.
+    g[`${prefix}_x`] = x;
+    g[`${prefix}_y`] = y;
+    g[`${prefix}_screen_x`] = screenX;
+    g[`${prefix}_screen_y`] = screenY;
+    g._lastTouchX = x;
+    g._lastTouchY = y;
+    g._lastTouchScreenX = screenX;
+    g._lastTouchScreenY = screenY;
+    g._lastTouchType = type;
+
+    if (type === "down") {
+      g.last_touch_x = x;
+      g.last_touch_y = y;
+      g.last_touch_screen_x = screenX;
+      g.last_touch_screen_y = screenY;
+      g._touchdownX = x;
+      g._touchdownY = y;
+      g._touchdownScreenX = screenX;
+      g._touchdownScreenY = screenY;
+    } else if (type === "move") {
+      g.touchdelta_x = x - Number(g.last_touch_x ?? x);
+      g.touchdelta_y = y - Number(g.last_touch_y ?? y);
+      g.touchdelta_screen_x = screenX - Number(g.last_touch_screen_x ?? screenX);
+      g.touchdelta_screen_y = screenY - Number(g.last_touch_screen_y ?? screenY);
+      g.last_touch_x = x;
+      g.last_touch_y = y;
+      g.last_touch_screen_x = screenX;
+      g.last_touch_screen_y = screenY;
+    }
+    return { x, y };
+  }
+
+  /**
+   * FIX (HITTEST PARITY): Mirror editor's per-object DOM hit-testing.
+   *
+   * Previously: simple recursive AABB walk that composed parent.x + child.x
+   * additively (ignoring rot/ui/parallax/scroll/grid/anchor). This worked for
+   * simple non-UI scenes but failed for:
+   *   - UI objects (transform.ui:true or anchor!="free"): these live in SCREEN
+   *     coords, not WORLD coords. Camera offset was wrongly applied to them.
+   *   - Children of parallax containers: camera factor was ignored.
+   *   - Children of scroll containers: scroll offset was ignored.
+   *   - Children of grid containers: cell layout offset was ignored.
+   *
+   * Now: reuse flattenWithWorldTransform (same as render) to get the EXACT
+   * world position of every object. Convert touch point to SCREEN coords
+   * (undo setPointerGlobals' world conversion) and compare against object's
+   * SCREEN position (which matches what the user SEES on screen).
+   *
+   * Returns the topmost (highest z-index) hit, with z-index resolved using
+   * the same logic as render() so ordering matches what the user SEES.
+   */
+  private hitTest(worldX: number, worldY: number) {
+    if (!this.state.objects || this.state.objects.length === 0) return null;
+
+    // Use the same flatten + parallax helpers as render() so positions match
+    // exactly what the user sees on screen.
+    const flatAll = flattenWithWorldTransform(this.state.objects);
+    const parallaxMap = computeParallaxFactors(this.state.objects);
+    const cam = this.state.camera;
+    const shakeX = Number(cam._shakeOffsetX || 0);
+    const shakeY = Number(cam._shakeOffsetY || 0);
+
+    // Touch point passed in (worldX, worldY) is in WORLD coords (screen + cam.x).
+    // setPointerGlobals does: worldX = screenX + cam.x
+    // So touch screen position (center-origin, no camera) = worldX - cam.x
+    const touchScreenX = worldX - cam.x;
+    const touchScreenY = worldY - cam.y;
+
+    let hit: any = null;
+    let bestZ = -Infinity;
+
+    for (const item of flatAll) {
+      const obj = item.obj;
+      const transform = obj.transform || {};
+      // VISIBILITY: skip invisible objects (same check as render).
+      if (transform.visible === false || obj.visible === false) continue;
+
+      const wx = item.worldX;
+      const wy = item.worldY;
+      const isUi = !!item.isUI;
+      const parallaxF = parallaxMap.get(obj.id) || { x: 1, y: 1 };
+      const width = Math.abs(Number(transform.sX || 50));
+      const height = Math.abs(Number(transform.sY || 50));
+
+      // Z-index resolution — match render() exactly so hit-testing respects
+      // what the user sees (topmost visible wins).
+      const zVal = transform.z;
+      let zResolved: number;
+      const isChild = item.depth > 0;
+      const depth = item.depth;
+      if (isUi) {
+        if (typeof zVal === "number" && Number.isFinite(zVal)) {
+          zResolved = zVal;
+        } else {
+          zResolved = 500 + (isChild ? depth : 0);
+        }
+      } else {
+        if (typeof zVal === "number" && Number.isFinite(zVal) && zVal !== 0) {
+          zResolved = zVal;
+        } else {
+          zResolved = isChild ? depth : 0;
+        }
+      }
+
+      // Object's SCREEN position (center-origin, no logicalW/2 offset since
+      // we're comparing in screen-coord which already has center origin).
+      //   - UI:    screenPos = wx (UI doesn't get camera offset)
+      //   - non-UI: screenPos = wx - cam.x * parallaxF - shake
+      // This matches render() formula `logicalW/2 + ...` (we omit the
+      // logicalW/2 + ... because we compare in center-origin coords).
+      let objScreenX: number, objScreenY: number;
+      if (isUi) {
+        objScreenX = wx;
+        objScreenY = wy;
+      } else {
+        objScreenX = wx - cam.x * parallaxF.x - shakeX;
+        objScreenY = wy - cam.y * parallaxF.y - shakeY;
+      }
+
+      // AABB check in screen coords.
+      if (touchScreenX >= objScreenX - width / 2 &&
+          touchScreenX <= objScreenX + width / 2 &&
+          touchScreenY >= objScreenY - height / 2 &&
+          touchScreenY <= objScreenY + height / 2 &&
+          zResolved >= bestZ) {
+        hit = obj;
+        bestZ = zResolved;
+      }
+    }
+
+    return hit;
+  }
+
+  /** Walk up the parent chain to find the nearest scroll container. */
+  private findScrollAncestor(object: any): any {
+    let current = object;
+    const visited = new Set<string>();
+    while (current) {
+      if (current.type === "scroll" && current.scroll) return current;
+      if (!current.parentId || visited.has(current.id)) return null;
+      visited.add(current.id);
+      current = byId(this.state.objects, current.parentId);
+    }
+    return null;
+  }
+
+  /** Clamp a scroll offset to [0, maxScroll] along one axis. */
+  private clampScrollValue(obj: any, axis: "x" | "y", value: number): number {
+    const sc = obj.scroll || {};
+    const viewport = Math.abs(Number(obj.transform?.[axis === "x" ? "sX" : "sY"] ?? 0));
+    let content = Number(axis === "x" ? sc.contentW : sc.contentH);
+    if (!content || content <= 0) {
+      const { w, h } = this.measureScrollContent(obj);
+      content = axis === "x" ? w : h;
+    }
+    const maxScroll = Math.max(0, content - viewport);
+    return Math.max(0, Math.min(maxScroll, value));
+  }
+
+  /** Auto-measure a scroll object's content bounds from its children. */
+  private measureScrollContent(object: any): { w: number; h: number } {
+    const sc = object.scroll || {};
+    let w = Number(sc.contentW || 0);
+    let h = Number(sc.contentH || 0);
+    let minX = 0, minY = 0, maxX = 0, maxY = 0;
+    const walk = (o: any, ox: number, oy: number) => {
+      const t = o.transform || {};
+      const x = ox + Number(t.x || 0);
+      const y = oy + Number(t.y || 0);
+      const hw = Math.abs(Number(t.sX ?? 50)) / 2;
+      const hh = Math.abs(Number(t.sY ?? 50)) / 2;
+      minX = Math.min(minX, x - hw); maxX = Math.max(maxX, x + hw);
+      minY = Math.min(minY, y - hh); maxY = Math.max(maxY, y + hh);
+
+      // FIX (GRID IN SCROLL): a grid CHILD lays its children out in cells
+      // (matching renderObject), not stacked at its own position.
+      const ownGrid = o.grid;
+      if (ownGrid) {
+        const columns = Math.max(1, Number(ownGrid.columns || 1));
+        const cellW = Math.max(1, Number(ownGrid.cellW || 64));
+        const cellH = Math.max(1, Number(ownGrid.cellH || 64));
+        const gapX = Math.max(0, Number(ownGrid.gapX || 0));
+        const gapY = Math.max(0, Number(ownGrid.gapY || 0));
+        const gridW = columns * cellW + (columns - 1) * gapX;
+        const alignX = ownGrid.align === "center" ? -gridW / 2 : -Math.abs(Number(t.sX || 0)) / 2;
+        (o.children || []).forEach((c: any, ci: number) => {
+          const col = ci % columns;
+          const row = Math.floor(ci / columns);
+          walk(c, x + alignX + col * (cellW + gapX) + cellW / 2,
+                  y - Math.abs(Number(t.sY || 0)) / 2 + row * (cellH + gapY) + cellH / 2);
+        });
+      } else {
+        (o.children || []).forEach((c: any) => walk(c, x, y));
+      }
+    };
+    (object.children || []).forEach((c: any) => walk(c, 0, 0));
+    if (w <= 0) w = maxX - minX;
+    if (h <= 0) h = maxY - minY;
+    return { w, h };
+  }
+
+  /** Render the scrollbar (track + thumb, image or color) for a scroll object. */
+  private renderScrollbar(object: any, host: HTMLElement, width: number, height: number) {
+    const sb = object.scroll?.scrollbar || {};
+    const show = sb.show ?? "auto";
+    if (show === "never") return;
+    const thickness = Math.max(4, Number(sb.thickness || 8));
+    const margin = Math.max(0, Number(sb.margin || 2));
+    const color = sb.color || "#ffffff";
+    const opacity = Math.max(0, Math.min(1, Number(sb.opacity ?? 0.6)));
+    const thumbMin = Math.max(8, Number(sb.thumbMin || 24));
+    const { w: contentW, h: contentH } = this.measureScrollContent(object);
+    const dir = object.scroll?.direction ?? "both";
+    const allowX = dir !== "vertical";
+    const allowY = dir !== "horizontal";
+    const showX = allowX && contentW > width;
+    const showY = allowY && contentH > height;
+    if (show === "auto" && !showX && !showY) return;
+
+    const makeBar = (vertical: boolean) => {
+      const viewportLen = vertical ? height : width;
+      const contentLen = vertical ? contentH : contentW;
+      const scrollVal = vertical ? Number(object.scroll?.y || 0) : Number(object.scroll?.x || 0);
+      const maxScroll = Math.max(0, contentLen - viewportLen);
+      const trackLen = viewportLen - margin * 2;
+      const thumbLen = Math.max(thumbMin, Math.min(trackLen, viewportLen * (viewportLen / Math.max(contentLen, 1))));
+      const thumbPos = maxScroll > 0 ? (scrollVal / maxScroll) * (trackLen - thumbLen) : 0;
+
+      const track = document.createElement("div");
+      track.style.position = "absolute";
+      track.style.opacity = String(opacity);
+      if (sb.trackImage) {
+        track.style.backgroundImage = `url("${String(sb.trackImage).replace(/"/g, '\\"')}")`;
+        track.style.backgroundSize = "100% 100%";
+        track.style.backgroundRepeat = "no-repeat";
+      } else {
+        track.style.background = color;
+      }
+      const thumb = document.createElement("div");
+      thumb.style.position = "absolute";
+      if (sb.thumbImage) {
+        thumb.style.backgroundImage = `url("${String(sb.thumbImage).replace(/"/g, '\\"')}")`;
+        thumb.style.backgroundSize = "100% 100%";
+        thumb.style.backgroundRepeat = "no-repeat";
+      } else {
+        thumb.style.background = color;
+        thumb.style.opacity = String(Math.min(1, opacity + 0.25));
+      }
+
+      if (vertical) {
+        track.style.right = `${margin}px`;
+        track.style.top = `${-height / 2 + margin}px`;
+        track.style.width = `${thickness}px`;
+        track.style.height = `${trackLen}px`;
+        thumb.style.left = "0";
+        thumb.style.top = `${thumbPos}px`;
+        thumb.style.width = `${thickness}px`;
+        thumb.style.height = `${thumbLen}px`;
+      } else {
+        track.style.bottom = `${margin}px`;
+        track.style.left = `${-width / 2 + margin}px`;
+        track.style.height = `${thickness}px`;
+        track.style.width = `${trackLen}px`;
+        thumb.style.top = "0";
+        thumb.style.left = `${thumbPos}px`;
+        thumb.style.height = `${thickness}px`;
+        thumb.style.width = `${thumbLen}px`;
+      }
+      track.appendChild(thumb);
+      host.appendChild(track);
+    };
+
+    if (showY || (show === "always" && allowY)) makeBar(true);
+    if (showX || (show === "always" && allowX)) makeBar(false);
+  }
+
+  private tick(time: number) {
+    if (!this.state.running) return;
+    // FIX (CRITICAL): Always schedule next frame in finally block — if any
+    // step throws, the game freezes silently. This ensures the loop survives.
+    try {
+      // Skip body when paused — keeps RAF alive for instant resume.
+      if (this.state.paused) {
+        this.render();
+        return;
+      }
+      // FIX (FPS CAP): Editor's GameEngineApp.tsx:2534-2549 caps to 60fps
+      // (or 30fps for low graphics quality) via TARGET_FRAME_MS. Without
+      // this cap, the runtime runs as fast as RAF allows (120fps on iPad,
+      // 144fps on desktop) — causing:
+      //   - Physics runs too fast (gravity × 2 jumps, velocities too high)
+      //   - Animation frame stepping too fast
+      //   - Scripts that read `delta` get a too-small value
+      // The editor explicitly skips frames that come too soon. We match
+      // the editor's exact behavior.
+      const TARGET_FRAME_MS = Number(this.state.globals.graphicsQuality) === 0 ? 33 : 16.67;
+      if (time - this.lastFrameTime < TARGET_FRAME_MS) {
+        return;
+      }
+      // FIX (DT CLAMP RANGE): Editor's GameEngineApp.tsx:2577 clamps dt to
+      // [1/120, 1/15] (~8.33ms to ~66.67ms). Runtime previously used
+      // [0.001, 0.1] (1ms to 100ms) — a much looser range. Looser clamp
+      // means physics can jump further on frame spikes (e.g. after GC pause),
+      // causing objects to teleport through walls and animations to skip.
+      // Match the editor's clamp exactly so behavior is consistent.
+      const frameDt = Math.min((time - this.lastTime) / 1000, 0.1);
+      this.lastTime = time;
+      this.lastFrameTime = time;
+      const dt = Math.max(1 / 120, Math.min(frameDt, 1 / 15));
+      // FIX: Use fixed dt for physics stability (matches editor behavior).
+      const fixedDt = Number(this.state.globals.graphicsQuality) === 0 ? 1 / 30 : 1 / 60;
+      this.state.globals.delta = dt;
+      this.state.globals.fixed_delta = fixedDt;
+      this.state.globals.current_time_sec = time / 1000;
+
+      // FIX (CRITICAL): Bake anchors into runtime transforms BEFORE scripts/physics.
+      // Without this, anchored/UI objects operate in author-space coordinates
+      // while physics expects display-space — causing "no gravity / scripts not working".
+      //
+      // FIX (RUNTIME VIEWPORT): Use the actual visible region (accounting for
+      // display mode + measured device size) so cover-mode cropping is
+      // respected. Previously this used the full logical region, which made
+      // edge-anchored UI drift inward from the screen edges on aspect ratios
+      // other than 16:9.
+      const visibleRegion = this.getVisibleRegion();
+      try {
+        // syncAnchorsToRuntime requires a Map to track original sizes across
+        // stretch↔non-stretch anchor switches. We keep one on the instance.
+        if (!this.anchorMap) this.anchorMap = new Map();
+        syncAnchorsToRuntime(this.state.objects, visibleRegion, this.logicalSize, this.anchorMap);
+      } catch (err) {
+        // Anchor sync is best-effort — don't let it kill the tick.
+      }
+
+      // FIX (KEY STATE PARITY): Clear edge-key maps at the START of each
+      // frame, mirroring the editor's per-frame reset at
+      // GameEngineApp.tsx:2946-2947. The shared `scriptEngine.ts` builtin
+      // `key_pressed()` reads `globals._keysPressed[key]`, so without this
+      // the "pressed this frame" edge flag would persist indefinitely.
+      const edgeKeysPrev = this.state.globals;
+      if (edgeKeysPrev._keysPressed) edgeKeysPrev._keysPressed = {};
+      if (edgeKeysPrev._keysReleased) edgeKeysPrev._keysReleased = {};
+
+      this.processPendingScriptTasks(time);
+      this.executeEvent("event_tick");
+      this.processStreamQueue();
+      this.processStreamMerges();
+      this.advanceAnimations(time);
+      this.applyPhysics(fixedDt);
+      this.processTypewriters(time);
+      this.processCreatedObjects();
+      this.state.objects = removeDestroyed(this.state.objects);
+      this.state.velocities = this.state.velocities.filter((velocity) => byId(this.state.objects, velocity.id));
+      this.render();
+    } catch (err) {
+      // Log but don't kill the loop.
+      this.log(`tick error: ${err instanceof Error ? err.message : String(err)}`, "error");
+    } finally {
+      // FIX (CRITICAL): Always schedule next frame, even if tick threw.
+      this.frame = requestAnimationFrame((nextTime) => this.tick(nextTime));
+    }
+  }
+
+  /**
+   * FIX (CRITICAL): Process typewriter animations — reveal chars over time,
+   * blink cursor, fire on_complete callback. Mirrors GameEngineApp.tsx logic.
+   */
+  private processTypewriters(time: number) {
+    const typewriters = this.state.typewriters;
+    if (!typewriters || Object.keys(typewriters).length === 0) return;
+    for (const key of Object.keys(typewriters)) {
+      const tw = typewriters[key];
+      if (!tw || tw.done) continue;
+      // Initialize start time on first process.
+      if (!tw._startTime) tw._startTime = time;
+      const elapsed = (time - tw._startTime) / 1000; // seconds
+      const charsPerSec = Math.max(1, Number(tw.speed || 30));
+      const targetChars = Math.min(tw.fullText?.length || 0, Math.floor(elapsed * charsPerSec));
+      if (targetChars !== tw.shownChars) {
+        tw.shownChars = targetChars;
+        tw.displayText = (tw.fullText || "").slice(0, targetChars);
+        // Update the text component on the target object.
+        const obj = byId(this.state.objects, tw.objId);
+        if (obj) {
+          const textComp = (obj.components || []).find((c: any) => c.type === "text");
+          if (textComp) textComp.text = tw.displayText + (targetChars < (tw.fullText?.length || 0) ? "▌" : "");
+        }
+      }
+      // Check completion.
+      if (targetChars >= (tw.fullText?.length || 0) && !tw._completed) {
+        tw._completed = true;
+        tw.done = true;
+        // Fire on_complete callback if provided.
+        if (typeof tw.onComplete === "function") {
+          try { tw.onComplete(); } catch {}
+        }
+        // Fire event on the object.
+        if (tw.objId) {
+          this.executeEvent("event_animation_finish", undefined, tw.objId);
+        }
+      }
+    }
+  }
+
+  /**
+   * FIX (CRITICAL): Fire event_load on objects created by create() builtin.
+   * Mirrors useScriptRunner.ts:1063-1070 processCreatedRuntimeObjects.
+   */
+  private processCreatedObjects() {
+    const created = this.state.createdIds;
+    if (!created || created.length === 0) return;
+    this.state.createdIds = [];
+    for (const id of created) {
+      // Fire event_load on the newly created object so its init scripts run.
+      this.executeEvent("event_load", undefined, id);
+    }
+  }
+
+  private advanceAnimations(time: number) {
+    const clips = this.pkg.project.animationClips || [];
+    const assets = this.pkg.project.assets || [];
+    // FIX (CRITICAL): Collect finished animations so we can fire
+    // event_animation_finish AFTER the walk (mirrors GameEngineApp.tsx:2211-2216).
+    const finished: { objId: string; clipId: string; clipName: string }[] = [];
+    walk(this.state.objects, (object) => {
+      const sprite = (object.components || []).find((component: any) => component.type === "sprite");
+      if (!sprite) return;
+      for (const animation of (object.components || []).filter((component: any) => component.type === "animation")) {
+        const clip = clips.find((entry: any) => entry.id === animation.clipId || entry.name === animation.clipId || entry.name === animation.clipName);
+        const clipFrames = (clip?.frameAssetIds || []).map((id: string) => assets.find((asset: any) => asset.id === id)?.url).filter(Boolean);
+        const frames = clipFrames.length ? clipFrames : (animation.frames || []);
+        if (!frames.length) continue;
+        if (animation.autoplay && animation.playing === false) animation.playing = true;
+        if (!animation.playing) continue;
+        const fps = Math.max(1, Number(clip?.fps || animation.fps || 12) * Math.max(0.01, Number(animation.speed || 1)));
+        const delay = 1000 / fps;
+        if (!animation._lastTime) {
+          animation._lastTime = time;
+          animation._idx = Number(animation._idx || 0);
+          sprite.assetUrl = frames[animation._idx % frames.length];
+          continue;
+        }
+        if (time - animation._lastTime < delay) continue;
+        const steps = Math.max(1, Math.floor((time - animation._lastTime) / delay));
+        let next = Number(animation._idx || 0) + steps;
+        if (next >= frames.length) {
+          if (animation.loop !== false) next %= frames.length;
+          else {
+            next = frames.length - 1;
+            animation.playing = false;
+            // FIX: Queue finish event.
+            finished.push({
+              objId: object.id,
+              clipId: clip?.id || animation.clipId || "",
+              clipName: clip?.name || animation.clipName || animation.clipId || "",
+            });
+          }
+        }
+        animation._idx = next;
+        animation._lastTime = time;
+        sprite.assetUrl = frames[next];
+      }
+    });
+    // FIX (CRITICAL): Fire event_animation_finish on each object that completed
+    // a non-looping animation this tick.
+    // FIX (ANIMATION GLOBALS): Editor's GameEngineApp.tsx:2802-2805 sets
+    // _animationName + _animationId globals BEFORE firing the event so scripts
+    // reading them get the correct values. Runtime previously fired the event
+    // without setting these — scripts got `undefined` for both globals.
+    for (const fin of finished) {
+      const g: any = this.state.globals;
+      g._animationName = fin.clipName || "";
+      g._animationId = fin.clipId || "";
+      this.executeEvent("event_animation_finish", undefined, fin.objId);
+    }
+  }
+
+  private applyPhysics(dt: number) {
+    const gravity = Number(this.state.globals.world_gravity ?? 1500);
+    const terminal = Number(this.state.globals.terminal_velocity ?? 3000);
+    // FIX (MEDIUM): Use shared applyVelRecursive from physicsTick.ts — this
+    // includes the gravity=0 horizontal damping branch (friction) that the
+    // inline walk previously missed.
+    applyVelRecursive(this.state.objects, this.state.velocities, dt, gravity, terminal);
+
+    const contacts = resolveCollisions(flattenForCollision(this.state.objects), this.state.velocities);
+    // FIX (COLLISION EXIT PER-OBJECT): Use a Map<key, contact> so we have
+    // the FULL contact info available for exit events (not just the key).
+    // Editor's GameEngineApp.tsx:2748,2753 uses prevMap: Map<string, contact>
+    // and iterates `for (const [oldKey, oldContact] of prevMap.entries())`.
+    // Runtime previously used Set<string> which only stored the keys — exit
+    // events were broadcast with no target + no collision globals.
+    const nextContactKeys = new Map<string, any>();
+    for (const contact of contacts) {
+      nextContactKeys.set(contact.key, contact);
+    }
+
+    // FIX (CRITICAL): Set collision globals before firing events — mirrors
+    // GameEngineApp.tsx:2182-2192 fireCollisionEvent. Without these, scripts
+    // reading collision_name / collision_normal_y / etc. get undefined.
+    const fireCollisionEvent = (eventName: string, contact: any, mirrored: boolean) => {
+      const selfObj = mirrored
+        ? byId(this.state.objects, contact.bId)
+        : byId(this.state.objects, contact.aId);
+      if (!selfObj) return;
+      const otherId = mirrored ? contact.aId : contact.bId;
+      const otherObj = byId(this.state.objects, otherId);
+      const g = this.state.globals;
+      g._collisionName = mirrored ? contact.aName : contact.bName;
+      g._collisionId = otherId || "";
+      g._collisionTags = (otherObj?.tags || []).join(",");
+      g._collisionLayer = otherObj?.layer || "default";
+      g._collisionGroups = (otherObj?.groups || []).join(",");
+      g._collisionSelfName = selfObj.name || "";
+      g._collisionSelfId = selfObj.id || "";
+      // Contact normal points from other → self.
+      g._collisionNormalX = mirrored ? -(contact.normalX || 0) : (contact.normalX || 0);
+      g._collisionNormalY = mirrored ? -(contact.normalY || 0) : (contact.normalY || 0);
+      g._collisionOverlapX = contact.overlapX || 0;
+      g._collisionOverlapY = contact.overlapY || 0;
+      // Fire on the SELF object only (per-object targeting, not broadcast).
+      this.executeEvent(eventName, undefined, selfObj.id);
+    };
+
+    for (const contact of contacts) {
+      const wasActive = this.contactKeys.has(contact.key);
+      if (!wasActive) {
+        // Enter fires on both objects.
+        fireCollisionEvent("event_collision_enter", contact, false);
+        fireCollisionEvent("event_collision_enter", contact, true);
+      }
+      // Stay fires on both objects.
+      fireCollisionEvent("event_collision_stay", contact, false);
+      fireCollisionEvent("event_collision_stay", contact, true);
+    }
+    // FIX (COLLISION EXIT PER-OBJECT): Fire exit on BOTH objects of each
+    // pair that was colliding last tick but is no longer colliding this
+    // tick. Editor's GameEngineApp.tsx:2793-2796 does this:
+    //   for (const [oldKey, oldContact] of prevMap.entries()) {
+    //     if (nextMap.has(oldKey)) continue;
+    //     fireCollisionEvent("event_collision_exit", oldContact, false);
+    //     fireCollisionEvent("event_collision_exit", oldContact, true);
+    //   }
+    // We previously broadcast event_collision_exit with NO target + NO
+    // collision globals — scripts couldn't tell who exited. Now we mirror
+    // the editor's per-object pattern.
+    for (const [oldKey, oldContact] of this.contactKeys.entries()) {
+      if (nextContactKeys.has(oldKey)) continue;
+      fireCollisionEvent("event_collision_exit", oldContact, false);
+      fireCollisionEvent("event_collision_exit", oldContact, true);
+    }
+    this.contactKeys = nextContactKeys;
+
+    // FIX (CRITICAL): Use shared updateCamera from physicsTick.ts — includes
+    // deadzone + smooth + camera shake support.
+    // MUST pass the full state (this.state), NOT just this.state.camera —
+    // updateCamera reads runState.camera AND runState.cameraShake separately.
+    // Previously passed this.state.camera → runState.camera was undefined →
+    // camera never followed target (silently caught by try/catch → fell back
+    // to inline camera with different smooth formula → position mismatch).
+    try {
+      updateCamera(this.state, this.state.objects, dt, performance.now());
+    } catch (camErr) {
+      // Debug: log the error so we can see why updateCamera fails.
+      console.error("[Applet Game] updateCamera error:", camErr);
+      // Fallback to inline camera follow if updateCamera fails.
+      const target = this.state.camera.targetId ? byId(this.state.objects, this.state.camera.targetId) : null;
+      if (target) {
+        const desiredX = Number(target.transform.x || 0) - Number(this.state.camera.offsetX || 0);
+        const desiredY = Number(target.transform.y || 0) - Number(this.state.camera.offsetY || 0);
+        const smooth = Number(this.state.camera.smooth || 0);
+        if (smooth > 0) {
+          // FIX: Match physicsTick.ts smooth formula exactly.
+          // Old: factor = Math.min(1, dt * smooth * 6)
+          // New: factor = 1.0 - Math.pow(0.5, dt * Math.max(1, 11 - smooth) * 2)
+          const factor = 1.0 - Math.pow(0.5, dt * Math.max(1, 11 - smooth) * 2);
+          this.state.camera.x += (desiredX - this.state.camera.x) * factor;
+          this.state.camera.y += (desiredY - this.state.camera.y) * factor;
+        } else {
+          this.state.camera.x = desiredX;
+          this.state.camera.y = desiredY;
+        }
+      }
+      // FIX: Also apply camera shake in fallback (was missing).
+      // Read from top-level cameraShake (same as updateCamera in physicsTick.ts).
+      const shake = this.state.cameraShake;
+      const now = performance.now();
+      if (shake && shake.until > now) {
+        this.state.camera._shakeOffsetX = (Math.random() - 0.5) * 2 * shake.intensity;
+        this.state.camera._shakeOffsetY = (Math.random() - 0.5) * 2 * shake.intensity;
+      } else if (shake) {
+        this.state.camera._shakeOffsetX = 0;
+        this.state.camera._shakeOffsetY = 0;
+      }
+    }
+  }
+
+  private processPendingScriptTasks(time: number) {
+    // PHASE-1 PR2: resume bytecode yields through the shared kernel. Same
+    // code path that the editor's `useScriptRunner` will use post-wiring.
+    resumeScriptTasks(
+      this.scriptTasks,
+      time,
+      execBuiltinCall,
+      (target: string) => {
+        this.state.pendingSceneRef = target;
+      },
+      (msg: string) => this.log(msg, "error")
+    );
+  }
+
+  private getProgram(script: any): CachedProgram | null {
+    // PHASE-1 PR2: delegate to the shared kernel's program cache so the
+    // editor (`useScriptRunner.compileCache`) and this shell hit the
+    // exact same parse/extract/compile pipeline. After PR3 lands, both
+    // sides will share this code path and any built-in execution
+    // optimisation lands in one place.
+    return getOrCompileProgram(this.programCache, script);
+  }
+
+  private executeEvent(eventType: string, targetName?: string, targetObjectId?: string) {
+    // PHASE-1 PR2: dispatch through shared kernel (executed by the same
+    // `executeEventDispatch` function the editor preview uses after it
+    // wires the React shell into `@/lib/runtime-core` too). This is the
+    // SINGLE point at which "what exec/run means" lives; both surfaces
+    // pin to byte-equivalent behavior.
+    const project = (this.pkg as any).project || {};
+    executeEventDispatch(
+      this.state,
+      this.programCache,
+      this.services,
+      {
+        assets: project.assets || [],
+        animationClips: project.animationClips || [],
+        scenes: (this.state.scenes as any[]).map((s) => ({ id: s.id, name: s.name })),
+      },
+      this.scriptTasks,
+      {
+        // Post-event lifecycle hooks — host-specific because they call
+        // back into the host's DOM/audio registry. The kernel itself
+        // remains pure.
+        processCreatedObjects: () => this.processCreatedObjects(),
+        applyPendingScene: () => this.applyPendingScene(),
+      },
+      (yields) => this.scriptTasks.push(...yields),
+      eventType,
+      targetName,
+      targetObjectId
+    );
+  }
+
+  private applyPendingScene() {
+    // PHASE-1 PR2: route scene-transition through the shared kernel.
+    // After PR3 lands, the editor's `applyPendingRuntimeSceneLoad` is
+    // replaced by the same function — eliminating the class of bugs
+    // where one side fires `event_scene_exit` before scripts finish
+    // mutating state and the other doesn't.
+    if (this.state.pendingSceneRef) {
+      coreApplyPendingScene(
+        this.state,
+        this.services,
+        {
+          executeEvent: (eventType, targetName, targetObjectId) =>
+            this.executeEvent(eventType, targetName, targetObjectId),
+          render: () => this.render(),
+        }
+      );
+    }
+  }
+
+  /**
+   * FIX (STREAM SCENE MISSING): the export runtime passed `streamSceneQueue`
+   * into scripts but never PROCESSED it — stream_scene()/merge_streamed_scene()
+   * silently did nothing (the editor's useScriptRunner has the full pipeline).
+   *
+   * In the standalone build all scenes + assets are already embedded in the
+   * package (data URLs), so "preload" completes instantly: resolve the scene,
+   * mark loadingProgress = 1, then fire the completion signal (event_<signal>).
+   */
+  private processStreamQueue() {
+    const queue = this.state.streamSceneQueue;
+    if (!queue || queue.length === 0) return;
+    const stillLoading: { name: string; signal: string }[] = [];
+    const completedSignals: { name: string; signal: string }[] = [];
+    for (const item of queue) {
+      const resolved = resolveRuntimeSceneReference(this.state.scenes, item.name);
+      if (!resolved.ok) {
+        this.log(`stream_scene("${item.name}") failed: scene not found.`, "error");
+        this.state.loadingProgress[item.name] = 0;
+        continue;
+      }
+      // Everything is inline → instant load.
+      this.state.loadingProgress[item.name] = 1;
+      completedSignals.push(item);
+    }
+    // Apply queue update BEFORE firing signals so nested stream_scene() calls
+    // can't re-emit the same completion.
+    this.state.streamSceneQueue = stillLoading;
+    for (const item of completedSignals) {
+      const eventName = `event_${item.signal}`;
+      try {
+        this.executeEvent(eventName);
+      } catch (error) {
+        this.log(`stream signal ${eventName} failed: ${error instanceof Error ? error.message : String(error)}`, "error");
+      }
+    }
+  }
+
+  /**
+   * FIX (STREAM SCENE MISSING): process merge_streamed_scene() requests —
+   * instantiate the scene objects, apply offset wrapper / parent attachment,
+   * tag _streamedFrom so unload_streamed_scene() can destroy them. Mirrors the
+   * editor's useScriptRunner merge pipeline.
+   */
+  private processStreamMerges() {
+    const merges = this.state.streamCompleted;
+    if (!merges || merges.length === 0) return;
+    this.state.streamCompleted = [];
+    for (const mergeReq of merges) {
+      const resolved = resolveRuntimeSceneReference(this.state.scenes, mergeReq.name);
+      if (!resolved.ok) continue;
+      const sourceObjects = JSON.parse(JSON.stringify(resolved.scene.objects || []));
+      const tagStreamed = (o: any, parentId: string | null) => {
+        o._streamedFrom = mergeReq.name;
+        o.id = genUniqueId("stream");
+        if (parentId) o.parentId = parentId;
+        if (o.components) o.components.forEach((c: any) => { c.id = genUniqueId("comp"); });
+        if (o.children) o.children.forEach((c: any) => tagStreamed(c, o.id));
+      };
+      // Find parent node if specified.
+      let parentFound: any = null;
+      if (mergeReq.parent) {
+        const findNode = (objs: any[]): any => {
+          for (const o of objs || []) {
+            if (o.name === mergeReq.parent || o.id === mergeReq.parent) return o;
+            if (o.children) { const found = findNode(o.children); if (found) return found; }
+          }
+          return null;
+        };
+        parentFound = findNode(this.state.objects);
+      }
+      let wrapperNode: any = null;
+      if (mergeReq.offset) {
+        const off = mergeReq.offset;
+        wrapperNode = {
+          id: genUniqueId("stream_wrapper"),
+          name: `${mergeReq.name}_chunk`,
+          type: "node",
+          color: "#444",
+          components: [],
+          children: [],
+          transform: {
+            x: off.x || 0, y: off.y || 0, sX: off.sX || 1, sY: off.sY || 1,
+            rot: off.rot || 0, anchor: "free", opacity: 1, z: 0, ui: false,
+          },
+          visible: true,
+          _streamedFrom: mergeReq.name,
+        };
+        sourceObjects.forEach((o: any) => tagStreamed(o, wrapperNode.id));
+        if (parentFound) wrapperNode.parentId = parentFound.id;
+      } else {
+        sourceObjects.forEach((o: any) => tagStreamed(o, parentFound ? parentFound.id : null));
+      }
+      // Init velocities + locals for new objects (recursive).
+      const initNew = (o: any) => {
+        this.state.velocities.push({ id: o.id, vx: 0, vy: 0, vrot: 0 });
+        this.state.locals[o.id] = this.state.locals[o.id] || {};
+        for (const comp of o.components || []) {
+          if (comp.type === "script") {
+            for (const lv of comp.localVars || []) {
+              let val: any = lv.value;
+              if (val === "true" || val === "True") val = true;
+              else if (val === "false" || val === "False") val = false;
+              else if (val !== "" && !isNaN(Number(val))) val = Number(val);
+              this.state.locals[o.id][lv.name] = val;
+            }
+          }
+        }
+        if (o.children) o.children.forEach(initNew);
+      };
+      sourceObjects.forEach(initNew);
+      if (wrapperNode) initNew(wrapperNode);
+
+      const attachToParent = (objs: any[], children: any[]): boolean => {
+        for (const o of objs) {
+          if (o.id === parentFound.id) {
+            o.children = [...(o.children || []), ...children];
+            return true;
+          }
+          if (o.children && attachToParent(o.children, children)) return true;
+        }
+        return false;
+      };
+      if (wrapperNode) {
+        if (parentFound) attachToParent(this.state.objects, [wrapperNode]);
+        else this.state.objects = [...this.state.objects, wrapperNode];
+      } else if (parentFound) {
+        attachToParent(this.state.objects, sourceObjects);
+      } else {
+        this.state.objects = [...this.state.objects, ...sourceObjects];
+      }
+      // Fire event_load on new objects so their scripts init.
+      const allNew = wrapperNode ? [wrapperNode, ...sourceObjects] : sourceObjects;
+      for (const obj of allNew) {
+        try {
+          this.executeEvent("event_load", undefined, obj.id);
+        } catch (err) {
+          this.log(`stream merge event_load failed: ${err instanceof Error ? err.message : String(err)}`, "error");
+        }
+      }
+    }
+  }
+
+  private playSound(id: string, volume: number) {
+    const asset = (this.pkg.project.assets || []).find((entry: any) => entry.id === id || entry.name === id);
+    if (!asset?.url) return;
+    const sound = new Audio(asset.url);
+    sound.volume = Math.max(0, Math.min(1, Number(volume) || 1));
+    sound.play().catch(() => {});
+    const list = this.audio.get(id) || [];
+    list.push(sound);
+    this.audio.set(id, list);
+    sound.addEventListener("ended", () => this.audio.set(id, (this.audio.get(id) || []).filter((entry) => entry !== sound)));
+  }
+
+  private stopSound(id: string) {
+    for (const sound of this.audio.get(id) || []) {
+      sound.pause();
+      sound.currentTime = 0;
+    }
+    this.audio.delete(id);
+  }
+
+  private log(message: string, type = "log") {
+    console[type === "error" ? "error" : "log"]("[Applet Game]", message);
+    // FIX (CRITICAL): Show ALL messages (say/print/log), not just errors.
+    // Previously `type === "error" ? message : ""` cleared the message div
+    // for non-error types, so say() and print() messages vanished instantly.
+    // Now: say/print/log display their message; error overwrites with red.
+    // Messages auto-clear after 3 seconds (matching editor behavior).
+    if (message) {
+      this.messages.textContent = message;
+      this.messages.style.color = type === "error" ? "#fecaca" : "#fecaca";
+      clearTimeout(this._msgTimer);
+      this._msgTimer = setTimeout(() => { this.messages.textContent = ""; }, 5000) as any;
+    } else if (type === "error") {
+      this.messages.textContent = "";
+    }
+  }
+  private _msgTimer: any = 0;
+
+  private render() {
+    this.worldLayer.replaceChildren();
+    const logicalW = this.logicalSize.w;
+    const logicalH = this.logicalSize.h;
+    const cam = this.state.camera;
+    const shakeX = Number(cam._shakeOffsetX || 0);
+    const shakeY = Number(cam._shakeOffsetY || 0);
+
+    // ===================================================================
+    // ARCHITECTURE FIX (PLAY ≠ EDITOR — single source of truth):
+    // -------------------------------------------------------------------
+    // Previously this render() used a RECURSIVE approach: each object
+    // rendered its own wrapper, then called renderObject(child, wrap, ...)
+    // to render children INSIDE that wrapper (nested DOM). The wrapper had
+    // isolation:isolate + z-index, creating a stacking context. This is the
+    // "Roblox-style Clip groups" pattern.
+    //
+    // The EDITOR's RunPreview.tsx uses a FLAT approach: it calls
+    // flattenWithWorldTransform() to produce a flat array of {obj, worldX,
+    // worldY, worldRot, depth, isUI}, then renders each item as a SIBLING
+    // in the world layer (NOT nested inside its parent's wrapper). Each
+    // item has its own clip-path computed by walking the parent chain.
+    //
+    // This divergence was the root cause of "Play ≠ editor preview":
+    //   - When a parent had visible:false, the runtime returned early and
+    //     skipped its whole subtree (children disappeared). Editor kept
+    //     rendering the (flattened) children.
+    //   - When a parent was type=clip with a clip-path, the runtime nested
+    //     children inside the clipped wrapper, hiding them. Editor's flat
+    //     siblings each had their own clip-path computed per-object.
+    //   - Stacking context isolation trapped children behind parent z-index
+    //     in runtime, but editor's flat siblings could escape freely.
+    //
+    // FIX: Refactor runtime to mirror editor's flat approach EXACTLY.
+    // We use the same flattenWithWorldTransform + computeParallaxFactors
+    // helpers, compute per-object clip-path by walking the parentId chain,
+    // and render each item as a sibling (not nested) in the world layer.
+    // This eliminates ALL structural divergences between editor Run and
+    // published-game Play.
+    // ===================================================================
+    const objects = this.state.objects;
+    // PERF: flatten + parallax maps computed once per render (not per object).
+    const flatAll = flattenWithWorldTransform(objects);
+    const parallaxMap = computeParallaxFactors(objects);
+    const objById = new Map<string, any>();
+    for (const item of flatAll) objById.set(item.obj.id, item.obj);
+
+    // Helper: walk parent chain to find nearest clip ancestor + compute its world position.
+    // Mirrors editor's RunPreview.tsx:859-901 clip-path logic exactly.
+    const computeClipPath = (item: any): string | undefined => {
+      const child = item.obj;
+      const wx = item.worldX;
+      const wy = item.worldY;
+      // Walk parent chain.
+      let cursor: any = child;
+      const visited = new Set<string>();
+      let clipAncestor: any = null;
+      while (cursor && !visited.has(cursor.id)) {
+        visited.add(cursor.id);
+        if (cursor.id !== child.id && (cursor.type === 'clip' || cursor.clipShape !== undefined || cursor.type === 'scroll')) {
+          clipAncestor = cursor;
+          break;
+        }
+        cursor = cursor.parentId ? objById.get(cursor.parentId) : undefined;
+      }
+      if (!clipAncestor) return undefined;
+      // Find the ancestor's flat entry to get its world position.
+      const ancestorEntry = flatAll.find((f: any) => f.obj.id === clipAncestor.id);
+      if (!ancestorEntry) return undefined;
+      const clipWorld = { x: ancestorEntry.worldX, y: ancestorEntry.worldY };
+      const clipShape = clipAncestor.clipShape || "rect";
+      const clipInset = clipAncestor.clipInset || 0;
+      const childW = Math.abs(Number(child.transform.sX || 50));
+      const childH = Math.abs(Number(child.transform.sY || 50));
+      if (clipShape === "polygon") {
+        const pts = clipAncestor.clipPoints || [];
+        if (pts.length < 3) return undefined;
+        return `polygon(${pts.map((p: any) =>
+          `${clipWorld.x + Number(p.x || 0) - (wx - childW / 2)}px ${clipWorld.y + Number(p.y || 0) - (wy - childH / 2)}px`
+        ).join(", ")})`;
+      }
+      const clipW = Math.abs(Number(clipAncestor.transform.sX || 50));
+      const clipH = Math.abs(Number(clipAncestor.transform.sY || 50));
+      const clipLeft = clipWorld.x - clipW / 2 + clipInset;
+      const clipRight = clipWorld.x + clipW / 2 - clipInset;
+      const clipTop = clipWorld.y - clipH / 2 + clipInset;
+      const clipBottom = clipWorld.y + clipH / 2 - clipInset;
+      const childLeft = wx - childW / 2;
+      const childRight = wx + childW / 2;
+      const childTop = wy - childH / 2;
+      const childBottom = wy + childH / 2;
+      const leftClip = Math.max(0, clipLeft - childLeft);
+      const rightClip = Math.max(0, childRight - clipRight);
+      const topClip = Math.max(0, clipTop - childTop);
+      const bottomClip = Math.max(0, childBottom - clipBottom);
+      return `inset(${topClip}px ${rightClip}px ${bottomClip}px ${leftClip}px)`;
+    };
+
+    // Sort flat items for deterministic paint order:
+    //   - Editor's RunPreview renders root + children in two separate loops.
+    //     Root loop is in `runObjects.map(...)` insertion order, child loop
+    //     is in `flatChildren.map(...)` flatten order. Both preserve
+    //     z-index via CSS — they don't sort by z; they rely on DOM order +
+    //     CSS zIndex for stacking.
+    //   - For runtime determinism (no React key reconciliation), we sort by
+    //     (z, id) so equal-z items render in stable order. The CSS zIndex
+    //     still wins over DOM order.
+    // However: GRID children's array order IS the layout order — we must
+    // NOT re-sort them. Editor's flattenWithWorldTransform preserves the
+    // array order for grid children, so we just preserve flatAll's order
+    // and only sort non-grid children.
+    //
+    // Simplification: we just render in flatAll order (which already
+    // preserves parent's children array order). DOM order + CSS zIndex
+    // gives us correct stacking. Matches editor's behavior.
+    const orderedItems = flatAll;
+
+    for (const item of orderedItems) {
+      const object = item.obj;
+      const rawTransform = object.transform || {};
+      // VISIBILITY: per-object. visible===false hides ONLY this object,
+      // NOT its children — children are flattened separately and rendered
+      // as siblings. This matches editor behavior.
+      if (rawTransform.visible === false || object.visible === false) continue;
+
+      const wx = item.worldX;
+      const wy = item.worldY;
+      const wr = item.worldRot;
+      const depth = item.depth;
+      const isChild = depth > 0;
+      const isUi = !!item.isUI;
+      const parallaxF = parallaxMap.get(object.id) || { x: 1, y: 1 };
+
+      // Position: world to screen. UI ignores camera + shake.
+      // FIX (CAMERA SHAKE SIGN): matches editor's `-shakeX` (was `+shakeX`).
+      const screenX = isUi
+        ? logicalW / 2 + wx
+        : logicalW / 2 + wx - cam.x * parallaxF.x - shakeX;
+      const screenY = isUi
+        ? logicalH / 2 + wy
+        : logicalH / 2 + wy - cam.y * parallaxF.y - shakeY;
+
+      const width = Math.abs(Number(rawTransform.sX || 50));
+      const height = Math.abs(Number(rawTransform.sY || 50));
+      const sprite = (object.components || []).find((c: any) => c.type === "sprite");
+      const text = (object.components || []).find((c: any) => c.type === "text");
+      const objOpacity = Math.max(0, Math.min(1, Number(rawTransform.opacity ?? 1)));
+
+      // Wrapper — zero-size stacking-context container at screen position.
+      // Editor uses absolute + marginLeft/-marginTop for centering. We use
+      // the same pattern so positions match exactly.
+      const wrap = document.createElement("div");
+      wrap.className = "applet-group";
+      wrap.style.position = "absolute";
+      wrap.style.left = `${screenX}px`;
+      wrap.style.top = `${screenY}px`;
+      wrap.style.width = `${width}px`;
+      wrap.style.height = `${height}px`;
+      wrap.style.marginLeft = `${-width / 2}px`;
+      wrap.style.marginTop = `${-height / 2}px`;
+      wrap.style.display = "flex";
+      wrap.style.alignItems = "center";
+      wrap.style.justifyContent = "center";
+      wrap.style.transform = `scale(${Number(rawTransform.sX || 1) < 0 ? -1 : 1}, ${Number(rawTransform.sY || 1) < 0 ? -1 : 1}) rotate(${wr}deg)`;
+      wrap.style.transformOrigin = "50% 50%";
+
+      // Z-index — match editor's RunPreview semantics exactly.
+      //   Root:    isScreenSpace ? (z ?? 500) : (z || 0)
+      //   Child:   isUI ? (z ?? 500 + depth) : (z || depth)
+      const zVal = rawTransform.z;
+      let zResolved: number;
+      if (isUi) {
+        if (typeof zVal === "number" && Number.isFinite(zVal)) {
+          zResolved = zVal;
+        } else {
+          zResolved = 500 + (isChild ? depth : 0);
+        }
+      } else {
+        if (typeof zVal === "number" && Number.isFinite(zVal) && zVal !== 0) {
+          zResolved = zVal;
+        } else {
+          zResolved = isChild ? depth : 0;
+        }
+      }
+      wrap.style.zIndex = String(zResolved);
+
+      // Background color: editor uses bgColor when no assetUrl or when stretch/fill is forced.
+      // Matches RunPreview.tsx:553-556.
+      const forceFill = rawTransform.anchor === "stretch";
+      const bgColor = sprite
+        ? (sprite.assetUrl && !sprite.stretch && !forceFill ? "transparent" : sprite.color)
+        : "transparent";
+      // Apply opacity ONLY to the sprite (not text). Editor pattern.
+      const finalBgColor = objOpacity <= 0 ? "transparent" : bgColor;
+      wrap.style.backgroundColor = finalBgColor;
+
+      // Clip-path — computed by walking parent chain (matches editor).
+      const clipPath = computeClipPath(item);
+      if (clipPath) wrap.style.clipPath = clipPath;
+
+      // Sprite layer (separate from text so opacity dims only the sprite).
+      if (sprite?.assetUrl) {
+        const spriteLayer = document.createElement("div");
+        spriteLayer.style.position = "absolute";
+        spriteLayer.style.inset = "0";
+        spriteLayer.style.pointerEvents = "none";
+        spriteLayer.style.opacity = String(objOpacity);
+        if (sprite.tile) {
+          spriteLayer.style.backgroundImage = `url("${String(sprite.assetUrl).replace(/"/g, '\\"')}")`;
+          spriteLayer.style.backgroundRepeat = "repeat";
+          const scale = Math.max(0.05, Number(sprite.tileScale || 1));
+          const tileW = this.measureTileSize(sprite.assetUrl) * scale;
+          const tileH = this.measureTileSize(sprite.assetUrl, true) * scale;
+          spriteLayer.style.backgroundSize = `${Math.max(1, tileW)}px ${Math.max(1, tileH)}px`;
+          spriteLayer.style.backgroundPosition = `${Number(sprite.tileOffsetX || 0)}px ${Number(sprite.tileOffsetY || 0)}px`;
+        } else {
+          const uvMode = sprite.uvMode;
+          if (uvMode === "crop" || uvMode === "fit") {
+            spriteLayer.style.backgroundImage = `url("${String(sprite.assetUrl).replace(/"/g, '\\"')}")`;
+            spriteLayer.style.backgroundRepeat = "no-repeat";
+            spriteLayer.style.backgroundSize = uvMode === "crop" ? "auto" : "contain";
+            spriteLayer.style.backgroundPosition = `${Number(sprite.uvX || 0)}px ${Number(sprite.uvY || 0)}px`;
+          } else {
+            const image = document.createElement("img");
+            image.src = sprite.assetUrl;
+            image.alt = object.name || "";
+            image.draggable = false;
+            image.style.width = "100%";
+            image.style.height = "100%";
+            image.style.objectFit = sprite.stretch || forceFill ? "fill" : "contain";
+            spriteLayer.appendChild(image);
+          }
+        }
+        // Tint image with `color` (multiply blend).
+        if (sprite.tint && sprite.color) {
+          const tintLayer = document.createElement("div");
+          tintLayer.style.position = "absolute";
+          tintLayer.style.inset = "0";
+          tintLayer.style.backgroundColor = sprite.color;
+          tintLayer.style.mixBlendMode = "multiply";
+          tintLayer.style.pointerEvents = "none";
+          spriteLayer.appendChild(tintLayer);
+        }
+        wrap.appendChild(spriteLayer);
+      }
+
+      // Text layer (keeps its own opacity independent of object opacity).
+      if (text) {
+        const label = document.createElement("div");
+        label.className = "applet-text";
+        label.textContent = translateGameText(this.state.localization, text.translationKey || "", this.state.activeLocale, text.text || "");
+        label.style.color = text.color || "#fff";
+        label.style.fontSize = `${Number(text.fontSize || 16)}px`;
+        label.style.fontFamily = text.fontFamily || "sans-serif";
+        label.style.textAlign = text.align || "center";
+        label.style.justifyContent = text.align === "left" ? "flex-start" : text.align === "right" ? "flex-end" : "center";
+        if (text.shadow) {
+          label.style.textShadow = "2px 2px 4px rgba(0,0,0,0.8), -1px -1px 0 #000, 1px -1px 0 #000, -1px 1px 0 #000, 1px 1px 0 #000";
+        }
+        if (text.outlineWidth) {
+          (label.style as any).WebkitTextStroke = `${Number(text.outlineWidth)}px ${text.outlineColor || "#000"}`;
+        }
+        if (typeof text.opacity === "number") {
+          label.style.opacity = String(Math.max(0, Math.min(1, text.opacity)));
+        }
+        wrap.appendChild(label);
+      }
+
+      // SCROLL: render the scrollbar overlay (track + thumb) on the viewport.
+      if (object.type === "scroll" && object.scroll) {
+        this.renderScrollbar(object, wrap, width, height);
+      }
+
+      // FIX (PER-WRAP POINTERDOWN): Attach pointerdown listener directly on
+      // the wrap element. This replaces the old hitTest approach — the
+      // browser's native hit-testing respects CSS transforms, clip-paths,
+      // z-index, so the clicked wrap IS the correct target. No manual AABB
+      // math needed. This is the SAME approach the editor's RunPreview.tsx
+      // uses (per-object React onPointerDown).
+      wrap.style.pointerEvents = "auto";
+      wrap.addEventListener("pointerdown", (event: PointerEvent) => {
+        this.handlePointerDown(event, object);
+      });
+      // FIX (TOUCH UP): Also attach pointerup listener so `on touch_up:`
+      // scripts fire on release. The pointerup fires on the wrap that
+      // received the pointerdown (browser keeps delivering events to the
+      // original target while pointer is captured).
+      wrap.addEventListener("pointerup", (event: PointerEvent) => {
+        this.handlePointerUp(event, object);
+      });
+      // FIX (TOUCH MOVE PARITY): Attach pointermove listener — mirror the
+      // editor's RunPreview.tsx:1016-1025 per-wrapper onPointerMove (which
+      // fires `event_obj_touch` with touchType="move" while the pointer is
+      // over the wrap). Without this, scripts using `on obj_touch("move")`
+      // never fire in exported games (the previous runtime only fired
+      // event_screen_touch on stage-level pointermove).
+      // Calls stopPropagation to prevent the stage-level
+      // processPointerMove from also firing for the same move, which
+      // would double-dispatch event_screen_touch / event_obj_touch.
+      wrap.addEventListener("pointermove", (event: PointerEvent) => {
+        try { event.stopPropagation(); } catch {}
+        try { event.preventDefault(); } catch {}
+        const point = this.setPointerGlobals(event, "move");
+        const prev = this.activePointers.get(event.pointerId);
+        this.activePointers.set(event.pointerId, {
+          x: point.x,
+          y: point.y,
+          targetObjectId: prev?.targetObjectId ?? object?.id ?? null,
+        });
+        // Fire event_obj_touch with touchType="move" (set by
+        // setPointerGlobals above to globals._lastTouchType="move") on
+        // this specific wrap's object — same as editor's `child.id`
+        // dispatch. Per-wrap events are inherently throttled to the
+        // browser's native hit-testing, no manual RAF coalesce needed.
+        this.executeEvent("event_obj_touch", object.name || "", object.id);
+      });
+
+      this.worldLayer.appendChild(wrap);
+    }
+  }
+}
+
+export function boot() {
+  const raw = (globalThis as any)[packageGlobal];
+  const parsed = parseGamePackage(raw);
+  const root = document.getElementById("app");
+  if (!root) return;
+  if (!parsed.ok) {
+    root.textContent = `Cannot start game: ${parsed.error}`;
+    return;
+  }
+  try {
+    new StandaloneGame(parsed.package, root).start();
+  } catch (error) {
+    root.textContent = `Cannot start game: ${error instanceof Error ? error.message : String(error)}`;
+  }
+}
+
+if (typeof document !== "undefined" && (globalThis as any)[packageGlobal]) boot();
