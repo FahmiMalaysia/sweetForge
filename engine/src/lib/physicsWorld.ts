@@ -1945,6 +1945,15 @@ export function stepPhysicsWorld(
     entry.wbDx = obj.transform.x - oldX;
     entry.wbDy = obj.transform.y - oldY;
     entry.wbDrot = Number(obj.transform.rot || 0) - oldRot;
+    // (v2.0.7) SNAP lompatan besar: kalau satu step menggerakkan badan
+    // > 64px (teleport skrip, load scene, rebuild badan), adunan render
+    // prev→curr akan "terbang" melintasi jarak itu selama beberapa frame —
+    // inilah rupa "visual lari / melayang jauh dari collision" selepas
+    // tukar scene semasa Run. Snap prev = curr supaya render terus di
+    // kedudukan sebenar pada frame ini.
+    if (Math.abs(entry.wbDx) + Math.abs(entry.wbDy) > 64) {
+      obj._prevT = { x: obj.transform.x, y: obj.transform.y, rot: obj.transform.rot || 0 };
+    }
     entry.teleported = false;
 
     let vel = velMap.get(id);

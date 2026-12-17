@@ -1008,6 +1008,14 @@ export default function GameEngineApp({ project, onBack, playOnly = false }: { p
   );
   const switchScene = (newSceneId: string) => {
     if (newSceneId === activeSceneId) return;
+    // (v2.0.7) GUARD OVERWRITE SCENE: tukar scene editor semasa Run DILARANG.
+    // Laporan pengguna: "main, tukar scene sambil run, exit → scene ter-
+    // overwrite". switchScene menulis `objects` (closure semasa) ke slot
+    // scene aktif (persistActiveScene) — bila dipanggil pertengahan Run /
+    // exit, closure `objects`/`activeSceneId` boleh STALE → kandungan scene
+    // lain tertulis ganti scene sebenar (data hilang). Game yang tukar
+    // scene masa main (load_scene) tetap berjalan — ini sekadar editor.
+    if (previewMode !== "edit") return;
     const transition = switchEditorScene(scenes, activeSceneId, objects, variables, newSceneId);
     if (!transition) return;
     clearHistory(historyRef.current);
