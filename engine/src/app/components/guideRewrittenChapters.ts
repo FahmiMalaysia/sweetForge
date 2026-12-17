@@ -365,6 +365,12 @@ on collision_enter("coin"):
         bodyEn: "For gravity and solid collisions, attach **Collision** (box/circle/polygon) and **Rigidbody** in the Properties.\n• **Dynamic** = affected by gravity & pushes (player, crates, cars).\n• **Static** = never moves (floors, walls).\n• **Kinematic** = moves only via script velocity, ignores gravity (moving platforms).",
       },
       {
+        headingMs: "Sistem koordinat: X kanan, Y KE BAWAH",
+        headingEn: "Coordinate system: X right, Y DOWN",
+        bodyMs: "Engine ni guna koordinat SKRIN, sama macam Scratch & Godot 2D: **X positif = kanan, Y positif = KE BAWAH**. Jadi **Y negatif = ke atas** (contoh: lompat → `vy = -650`), **Y positif = ke bawah** (jatuh). Objek di (100, 50) bermaksud 100px ke kanan dan 50px ke BAWAH dari pusat dunia. Rotasi positif = ikut arah jam (jam pusingan ke kanan). Ingat rule ni bila tulis `set_position()`, `velocity()`, `transform()` dan `create()` — semua ikut konvensyen sama.",
+        bodyEn: "This engine uses SCREEN coordinates like Scratch & Godot 2D: **+X = right, +Y = DOWN**. So **negative Y = up** (jump → `vy = -650`) and **positive Y = down** (falling). Object at (100, 50) means 100px right and 50px DOWN from the world center. Positive rotation = clockwise. Apply this rule to `set_position()`, `velocity()`, `transform()` and `create()` — they all share the same convention.",
+      },
+      {
         headingMs: "Gerak & Lompat guna velocity() + is_grounded()",
         headingEn: "Move & Jump with velocity() + is_grounded()",
         bodyMs: "Dalam engine ini, paksi **Y menunjuk ke bawah** (nilai negatif = naik ke atas, nilai positif = turun ke bawah). Jadi untuk lompat, bagi `vy` negatif (contoh `-650`). Semak `is_grounded()` dulu supaya pemain tak boleh lompat di udara berkali-kali.",

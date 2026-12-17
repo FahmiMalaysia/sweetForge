@@ -272,6 +272,22 @@ export interface AnchorRuntimeEntry {
  *
  * Root objects and children are traversed recursively.
  */
+/** (v2.0.6) Objek participant FIZIK: ada Rigidbody atau Wheel. Transform
+ * objek ni dimiliki oleh fizik (write-back setiap frame) — anchor bake TIDAK
+ * BOLEH menulisnya (dulu bake teleport kereta ke posisi anchor setiap tick,
+ * fizik tulis balik, wheel joint lawan → "kereta melayang / tayar terpisah /
+ * visual lari"). Anak HUD ber-anchor di bawah objek fizik masih dibake
+ * relatif kedudukan live parent. */
+function hasRigidbodyOrWheel(obj: any): boolean {
+  const comps = obj?.components;
+  if (!comps) return false;
+  for (let i = 0; i < comps.length; i++) {
+    const t = comps[i]?.type;
+    if (t === "rigidbody" || t === "wheel") return true;
+  }
+  return false;
+}
+
 export function syncAnchorsToRuntime(
   objects: any[],
   visibleRegion: VisibleRegion,
@@ -293,6 +309,22 @@ export function syncAnchorsToRuntime(
     const anchor = transform.anchor || "free";
     const layoutActive = isAnchored(anchor, !!transform.ui);
     const layoutKey = `${anchor}:${transform.ui ? "ui" : "world"}`;
+
+    // (v2.0.6) PHYSICS EXEMPTION — jangan bake transform objek fizik.
+    // Dulu: bake setiap tick menulis semula transform kereta (anchor ≠
+    // "free") ke posisi terkunci skrin SEBELUM fizik → fizik tulis balik →
+    // SetTransform gate teleport badan → wheel joint lawan balik → kereta
+    // "melayang", tayar/disc terpisah dari visual, objek lari lintang
+    // papan. Kini: transform objek fizik 100% milik fizik; anak ber-anchor
+    // di bawahnya masih dibake relatif kedudukan live (HUD ikut skrin).
+    if (hasRigidbodyOrWheel(obj)) {
+      const pdx = parentDisplayX + finite(transform.x);
+      const pdy = parentDisplayY + finite(transform.y);
+      for (const child of obj.children || []) {
+        processObj(child, pdx, pdy, depth + 1);
+      }
+      return;
+    }
 
     // Bug #2 fix: handle anchor switch FROM stretch to a non-layout anchor
     // (e.g. "free" with ui=false). When the new anchor is not layout-active,
