@@ -530,6 +530,16 @@ export function RunPreview({
         className="absolute inset-0 flex items-center justify-center overflow-hidden touch-none select-none"
         style={{
           backgroundColor: isNativeAndroid ? "transparent" : "#000",
+          // (v2.0.4) LONG-PRESS GUARD — tahan (hold) objek dalam Run tidak
+          // lagi menaikkan UI native Chrome/Android: selection highlight,
+          // callout "simpan imej/kongsi", dan tap-highlight biru.
+          // `touch-none` (touch-action: none) + `select-none` sudah pada
+          // className; inline props ini menambung selebihnya merentas
+          // browser/WebView (iOS callout + tap highlight tiada utility).
+          userSelect: "none",
+          WebkitUserSelect: "none",
+          WebkitTouchCallout: "none",
+          WebkitTapHighlightColor: "transparent",
           ...(isPaused ? { pointerEvents: "none" } : {}),
         }}
         onPointerDown={(e) => {
@@ -591,6 +601,16 @@ export function RunPreview({
             n.params.touchType === "up",
           );
         }}
+        onContextMenu={(e) => {
+          // (v2.0.4) LONG-PRESS: menu Chrome (klik kanan & tekan-lama pada
+          // imej → "Buka imej dalam tab baharu / Muat turun") ditutup di
+          // peringkat wrapper — meliputi kawasan kosong dan semua objek
+          // yang tiada handler sendiri (child objects, joystick, dll).
+          e.preventDefault();
+          e.stopPropagation();
+          return false;
+        }}
+        onDragStart={(e) => e.preventDefault()}
       >
         {/* Game canvas — saiz TETAP = logicalSize (1280×720 atau 720×1280).
             SAMA macam editor. Uniform scale Math.max (Cover/Crop) supaya:
@@ -919,6 +939,13 @@ export function RunPreview({
                   })(),
                   // Z-order — UI objects default ke high z (500) kalau tak set.
                   zIndex: isScreenSpace ? (obj.transform.z ?? 500) : (obj.transform.z || 0),
+                  // (v2.0.4) LONG-PRESS GUARD — selepas wrapper handler, ini
+                  // guard sesama objek (kalau wrapper berubah). Buang callout
+                  // simpan-imej + tap-highlight pada setiap objek.
+                  userSelect: "none",
+                  WebkitUserSelect: "none",
+                  WebkitTouchCallout: "none",
+                  WebkitTapHighlightColor: "transparent",
                 }}
               >
                 {/* Invisible Touch Bounds based on Collision if available */}
@@ -1157,6 +1184,16 @@ export function RunPreview({
                       child.name,
                     );
                   }}
+                  onContextMenu={(e) => {
+                    // (v2.0.4) LONG-PRESS: root objects sudah ada handler ini,
+                    // tapi CHILD loop terlepas sebelum ni — sebab itu hold pada
+                    // button/image anak (contoh: tayar anak badan kereta)
+                    // menaikkan UI Chrome (simpan imej/pilih teks). Kini sama
+                    // macam root: menu ditutup + callout/highlight disingkir.
+                    e.preventDefault();
+                    e.stopPropagation();
+                    return false;
+                  }}
                   style={{
                     left: (typeof left === 'number' && !isNaN(left) && isFinite(left)) ? left : 0,
                     top: (typeof top === 'number' && !isNaN(top) && isFinite(top)) ? top : 0,
@@ -1164,6 +1201,11 @@ export function RunPreview({
                     height: sSY,
                     marginLeft: -sSX / 2,
                     marginTop: -sSY / 2,
+                    // (v2.0.4) LONG-PRESS GUARD — sama macam root loop (lihat atas).
+                    userSelect: "none",
+                    WebkitUserSelect: "none",
+                    WebkitTouchCallout: "none",
+                    WebkitTapHighlightColor: "transparent",
                     transform: `scale(${child.transform.sX < 0 ? -1 : 1}, ${child.transform.sY < 0 ? -1 : 1}) rotate(${(typeof wr === 'number' && !isNaN(wr) && isFinite(wr)) ? wr : 0}deg)`,
                     transformOrigin: "50% 50%",
                     // UPGRADE: Buang opacity dari wrapper (sama macam editor).
