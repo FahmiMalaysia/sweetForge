@@ -27,7 +27,7 @@
 
 import type { RunState } from "./useScriptRunner";
 import { aabbBounds } from "./collisionMath";
-import { composeChildWorld } from "./childUtils";
+import { composeChildWorld, getInterpolatedWorldFrame } from "./childUtils";
 import { stepPhysicsWorld, isPlanckOwned, stampParentRef } from "./physicsWorld";
 
 export type { PhysicsContact } from "./physicsWorld";
@@ -264,25 +264,19 @@ export function updateCamera(runState: any, nextObjects: any[], dt: number, time
   if (cam.targetId) {
     const targetObj = findObjectByIdRecursive(nextObjects, cam.targetId);
     if (targetObj) {
-      // WORLD-space target: instance children (Scene Sub embedded in Main)
-      // live at parentOffset + local — the same rule the renderer uses.
-      // _pwx/_pwy are stamped every frame by flattenForCollision().
-      // INTERPOLATION: prefer the physics-owned target's _renderT (blended
-      // display transform) so the camera tracks what the player actually
-      // SEES — following the raw post-step transform made the camera jump
-      // in 60 Hz bursts while the sprite moved smoothly on 120 Hz screens,
-      // which reads as a 1-2 px relative wobble between player and world.
-      const rt = (targetObj as any)._renderT || targetObj.transform;
-      // v2.0.2 ORBIT: world = parent + R(parentRot)·local — sama dengan renderer.
-      const tw = composeChildWorld(
-        Number((targetObj as any)._pwx || 0),
-        Number((targetObj as any)._pwy || 0),
-        Number((targetObj as any)._pwrot || 0),
-        Number(rt.x || 0),
-        Number(rt.y || 0),
-      );
-      const targetX = tw.x - (cam.offsetX || 0);
-      const targetY = tw.y - (cam.offsetY || 0);
+      // Follow the exact world frame used by RunPreview: current parent-chain
+      // transforms + physics render interpolation. `_pwx/_pwy` are stamped
+      // before Box2D steps, so using them here lags a child target by its
+      // parent's movement for one physics frame (and breaks rotated parents).
+      const targetFrame = getInterpolatedWorldFrame(nextObjects, cam.targetId);
+      const targetXWorld = targetFrame
+        ? targetFrame.worldX
+        : Number(targetObj.transform?.x || 0);
+      const targetYWorld = targetFrame
+        ? targetFrame.worldY
+        : Number(targetObj.transform?.y || 0);
+      const targetX = targetXWorld - (cam.offsetX || 0);
+      const targetY = targetYWorld - (cam.offsetY || 0);
       const dz = cam.deadzone || 0;
       const dx = targetX - cam.x;
       const dy = targetY - cam.y;
