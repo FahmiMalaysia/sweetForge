@@ -248,6 +248,33 @@ describe("Syntax features — Python completeness", () => {
     expect(ctx.globals.n).toBe(5);
   });
 
+  it("binds else to its indentation level and continues with later tick calls", () => {
+    const ctx = makeCtx([{ id: "car", name: "car", transform: { x: 0, y: 0 } }]);
+    ctx.objId = "car";
+    const program = parseScript(`on run:
+  g.speed = 100
+  g.break = False
+  g.gas = False
+on tick:
+  if g.gas == True:
+    if g.speed < 3000:
+      g.speed += 20
+  else:
+    if g.speed > 20:
+      g.speed -= 20
+  velocity(vx=g.speed)
+  camera_follow("car", offset_x=0, offset_y=0)
+  print_debug("speed", g.speed)`);
+
+    runEvent(program, "event_run", ctx);
+    runEvent(program, "event_tick", ctx);
+
+    expect(ctx.globals.speed).toBe(80);
+    expect(ctx.velocities.find((v: any) => v.id === "car")?.vx).toBe(80);
+    expect(ctx.camera.targetId).toBe("car");
+    expect(ctx.debugVars.speed.value).toBe("80");
+  });
+
   it("nested if/else inside for", () => {
     const ctx = makeCtx();
     runEvent(parseScript("on run:\n    arr = [1, 2, 3, 4, 5]\n    s = 0\n    for x in arr:\n        if x % 2 == 0:\n            s += x * 10\n        else:\n            s += x\n    g.s = s"), "event_run", ctx);

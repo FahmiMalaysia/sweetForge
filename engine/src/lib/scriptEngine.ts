@@ -177,9 +177,12 @@ function tokenize(code: string): Token[] {
       } else {
         push({ type: "newline", value: "\n", indent, line: startPos.line, column: startPos.column });
       }
-      // Update line/col to after the newline (next line starts at col 0).
+      // Move to the first token on the next line. Keep its visual indentation
+      // in curCol as well as on the newline token: parseIf may consume newline
+      // tokens before an outer block regains control, and the token column is
+      // then the only remaining way to recover that dedent boundary.
       curLine++;
-      curCol = 0;
+      curCol = indent;
       i = j;
       continue;
     }
@@ -603,6 +606,11 @@ class Parser {
       }
 
       const nextTok = this.tokens[lookPos];
+      // Most callers enter parseBlock immediately after a newline, but
+      // parseIf may consume intervening newlines while looking for a matching
+      // elif/else. In that case, recover this line's indentation from its
+      // first token column so dedent boundaries are still respected.
+      if (nextIndent < 0) nextIndent = nextTok.column ?? 0;
       if (nextTok.type === "keyword") {
         if (nextTok.value === "on" || nextTok.value === "elif" || nextTok.value === "else") break;
         if (nextTok.value === "end") {
@@ -614,6 +622,10 @@ class Parser {
       if (minIndent < 0) {
         minIndent = nextIndent >= 0 ? nextIndent : 0;
       } else if (nextIndent >= 0 && nextIndent < minIndent) {
+        // Leave the parser at the dedented statement. A parent block may need
+        // to consume it, and its indentation is otherwise lost after callers
+        // skip the preceding newline tokens.
+        this.pos = lookPos;
         break;
       }
 
@@ -725,13 +737,22 @@ class Parser {
   }
 
   parseIf(): Stmt {
-    this.next();
+    const ifTok = this.next();
+    // `else`/`elif` belongs to this `if` only when it is aligned with the
+    // `if` header. Without this check, an `else` aligned with an outer `if`
+    // is incorrectly consumed by a nested `if` (nearest-if parsing alone is
+    // not sufficient when indentation defines block structure).
+    const ifIndent = ifTok.column ?? 0;
     const cond = this.parseExpr();
     if (this.peek().type === "op" && this.peek().value === ":") this.next();
     const body = this.parseBlock();
     const branches: { cond: Expr | null; body: Stmt[] }[] = [{ cond, body }];
     this.skipNewlines();
-    while (this.peek().type === "keyword" && (this.peek().value === "elif" || this.peek().value === "else")) {
+    while (
+      this.peek().type === "keyword" &&
+      (this.peek().value === "elif" || this.peek().value === "else") &&
+      (this.peek().column ?? 0) === ifIndent
+    ) {
       const kw = this.next().value;
       if (kw === "elif") {
         const cond2 = this.parseExpr();
