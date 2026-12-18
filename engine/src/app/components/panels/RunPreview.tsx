@@ -1576,7 +1576,18 @@ export function RunPreview({
               .filter((c) => c.type === "script")
               .flatMap((c) => ((c as ScriptComponent).localVars || []).filter((v) => v.logToConsole).map((v) => ({ objName: obj.name, objId: obj.id, v }))),
           );
-          const errList = runtimeErrors || [];
+          // Coordinate diagnostic only: UI Layer opts an object into screen-space
+          // layout, where (0,0) is not the world origin at canvas centre. Keep
+          // this as a Debug Run warning; never rewrite transforms or runtime state.
+          const uiLayerWarnings = flatAll
+            .filter((item: any) => item.obj?.transform?.ui === true && !hiddenObjectIds.has(item.obj.id))
+            .map((item: any) => ({
+              type: "warn" as const,
+              time: 0,
+              count: 1,
+              msg: `UI Layer ON on “${item.obj.name || item.obj.id}”: position uses screen-space coordinates, so (0, 0) is not the world centre. If this is a gameplay object, turn UI Layer off.`,
+            }));
+          const errList = [...(runtimeErrors || []), ...uiLayerWarnings];
           const errMsgSet = new Set(errList.map((e) => e.msg));
           // Elak papar mesej ralat yang sama 2 kali (sekali dalam kad ERR/WARN, sekali lagi dalam debugLogs)
           const cleanLogs = debugLogs.filter((l) => !errMsgSet.has(l.msg));
