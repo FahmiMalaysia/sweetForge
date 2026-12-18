@@ -84,8 +84,9 @@ export const TransformGizmos: React.FC<Props> = ({ obj, transformMode, canvasZoo
   const centerDotR = hyb(0.015, 2, minDim);
   // Crosshair arm: small, min 4px screen
   const crosshairLen = hyb(0.04, 4, minDim);
-  // Touch target radius for fingertip (invisible hit area): min 22px screen
-  const touchTargetR = 22 / zoom;
+  // Touch target radius for fingertip (invisible hit area): min 26px screen
+  // (v2.0.8: 22 → 26 — lebih relahtolak untuk jari pada skrin sentuh)
+  const touchTargetR = 26 / zoom;
 
   // Common SVG props
   const svgProps = {

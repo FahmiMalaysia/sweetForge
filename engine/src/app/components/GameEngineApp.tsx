@@ -4734,7 +4734,12 @@ const selectedObj = objects.find((o)=>o.id === selectedId) || null;
                         if (isNodeLike) return "rgba(255, 255, 255, 0.04)";
                         return bgColor;
                       })(),
-                      zIndex: (obj.transform.z || 0) + (selectedId === obj.id ? 1000 : 0),
+                      // (v2.0.8) GIZMO TOUCH/Z FIX: objek DIPILIH sentiasa di
+                      // atas SEMUA objek lain semasa edit. Dulu bump +1000 sahaja —
+                      // objek lain dengan z >= 1000 (ditetapkan di Properties)
+                      // melitupi gizmo move/scale/rotate → tap touchscreen kena
+                      // objek atas, gizmo "tak work". 100000 > mana-mana z praktikal.
+                      zIndex: selectedId === obj.id ? 100000 : (obj.transform.z || 0),
                     }}
                   >
                     {/* SCENE COMPOSITION: anchor badge — shows the source scene
@@ -5554,7 +5559,11 @@ const selectedObj = objects.find((o)=>o.id === selectedId) || null;
                         // CLIP PATH — apply bila child ada Clip component.
                         // Bahagian luar clip area di-HIDE (bukan delete). Gerak child = ia ikut.
                         clipPath: childClipPath,
-                        zIndex: isChildSelected ? 1001 : (child.transform.z || 0) + depth,
+                        // (v2.0.8) GIZMO TOUCH/Z FIX — sama macam root: child
+                        // dipilih (contoh tayar anak kereta) mesti di ATAS semua
+                        // root/objek lain; dulu dikunci 1001 → root z > 1001
+                        // melitupi gizmo child sepenuhnya.
+                        zIndex: isChildSelected ? 100000 : (child.transform.z || 0) + depth,
                       }}
                     >
                       {(child as any).type === "tilemap" && (() => {
