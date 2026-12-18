@@ -200,10 +200,19 @@ export const TransformGizmos: React.FC<Props> = ({ obj, transformMode, canvasZoo
       style: { pointerEvents: "auto" as const },
     };
 
-    // Touch target for corner handles — 22px minimum screen radius
-    const cornerTouchR = Math.max(hs * 1.5, 22 / zoom);
-    const edgeTouchW = Math.max(edgeW * 1.3, 22 / zoom);
-    const edgeTouchH = Math.max(edgeH * 2, 22 / zoom);
+    // Touch target for corner handles — 22px minimum screen radius.
+    // (v2.0.10) FIX HIT-OVERLAP: dulu radius 22px TANPA clamp — untuk objek
+    // kecil (disc ~24px) keempat-empat bulatan sentuh meliputi SELURUH objek,
+    // dan SVG menerima pointer pada elemen YANG AKHIR dalam DOM → tekan titik
+    // TL/TR/BL selalu kena BR (elemen terakhir) → hanya satu corner "sempurna"
+    // (laporan pengguna). Clamp radius ≤ separuh dimensi supaya bulatan
+    // jiran TIDAK bertindih di titik corner; minimum kekal 22px bila muat.
+    const cornerTouchR = Math.max(
+      hs * 1.5,
+      Math.min(22 / zoom, Math.max(4, Math.min(halfW, halfH))),
+    );
+    const edgeTouchW = Math.max(edgeW * 1.3, Math.min(22 / zoom, Math.max(4, halfW)));
+    const edgeTouchH = Math.max(edgeH * 2, Math.min(22 / zoom, Math.max(4, halfH)));
 
     return (
       <svg {...svgProps}>
@@ -214,31 +223,6 @@ export const TransformGizmos: React.FC<Props> = ({ obj, transformMode, canvasZoo
           strokeDasharray={`${crosshairLen * 1.5},${crosshairLen * 1.5}`}
           pointerEvents="none"
         />
-
-        {/* Corner handles — TL */}
-        <g style={{ cursor: "nwse-resize", pointerEvents: "auto" }}
-           onPointerDown={(e) => onHandleDown(e, { _scaleCorner: "tl" })}>
-          <circle cx={-halfW} cy={-halfH} r={cornerTouchR} fill="transparent" />
-          <rect x={-halfW - hs / 2} y={-halfH - hs / 2} width={hs} height={hs} {...cornerProps} />
-        </g>
-        {/* TR */}
-        <g style={{ cursor: "nesw-resize", pointerEvents: "auto" }}
-           onPointerDown={(e) => onHandleDown(e, { _scaleCorner: "tr" })}>
-          <circle cx={halfW} cy={-halfH} r={cornerTouchR} fill="transparent" />
-          <rect x={halfW - hs / 2} y={-halfH - hs / 2} width={hs} height={hs} {...cornerProps} />
-        </g>
-        {/* BL */}
-        <g style={{ cursor: "nesw-resize", pointerEvents: "auto" }}
-           onPointerDown={(e) => onHandleDown(e, { _scaleCorner: "bl" })}>
-          <circle cx={-halfW} cy={halfH} r={cornerTouchR} fill="transparent" />
-          <rect x={-halfW - hs / 2} y={halfH - hs / 2} width={hs} height={hs} {...cornerProps} />
-        </g>
-        {/* BR */}
-        <g style={{ cursor: "nwse-resize", pointerEvents: "auto" }}
-           onPointerDown={(e) => onHandleDown(e, { _scaleCorner: "br" })}>
-          <circle cx={halfW} cy={halfH} r={cornerTouchR} fill="transparent" />
-          <rect x={halfW - hs / 2} y={halfH - hs / 2} width={hs} height={hs} {...cornerProps} />
-        </g>
 
         {/* Edge handles — top (Y axis, green) */}
         <g style={{ cursor: "ns-resize", pointerEvents: "auto" }}
@@ -267,6 +251,31 @@ export const TransformGizmos: React.FC<Props> = ({ obj, transformMode, canvasZoo
           <ellipse cx={halfW} cy={0} rx={edgeTouchH / 2} ry={edgeTouchW / 2} fill="transparent" />
           <rect x={halfW - edgeH / 2} y={-edgeW / 2} width={edgeH} height={edgeW}
             fill="#ff4444" fillOpacity={0.75} stroke="#fff" strokeWidth={Math.max(0.5, 0.5 / zoom)} />
+        </g>
+
+        {/* Corner handles — TL */}
+        <g style={{ cursor: "nwse-resize", pointerEvents: "auto" }}
+           onPointerDown={(e) => onHandleDown(e, { _scaleCorner: "tl" })}>
+          <circle cx={-halfW} cy={-halfH} r={cornerTouchR} fill="transparent" />
+          <rect x={-halfW - hs / 2} y={-halfH - hs / 2} width={hs} height={hs} {...cornerProps} />
+        </g>
+        {/* TR */}
+        <g style={{ cursor: "nesw-resize", pointerEvents: "auto" }}
+           onPointerDown={(e) => onHandleDown(e, { _scaleCorner: "tr" })}>
+          <circle cx={halfW} cy={-halfH} r={cornerTouchR} fill="transparent" />
+          <rect x={halfW - hs / 2} y={-halfH - hs / 2} width={hs} height={hs} {...cornerProps} />
+        </g>
+        {/* BL */}
+        <g style={{ cursor: "nesw-resize", pointerEvents: "auto" }}
+           onPointerDown={(e) => onHandleDown(e, { _scaleCorner: "bl" })}>
+          <circle cx={-halfW} cy={halfH} r={cornerTouchR} fill="transparent" />
+          <rect x={-halfW - hs / 2} y={halfH - hs / 2} width={hs} height={hs} {...cornerProps} />
+        </g>
+        {/* BR */}
+        <g style={{ cursor: "nwse-resize", pointerEvents: "auto" }}
+           onPointerDown={(e) => onHandleDown(e, { _scaleCorner: "br" })}>
+          <circle cx={halfW} cy={halfH} r={cornerTouchR} fill="transparent" />
+          <rect x={halfW - hs / 2} y={halfH - hs / 2} width={hs} height={hs} {...cornerProps} />
         </g>
 
         {/* Center crosshair */}
