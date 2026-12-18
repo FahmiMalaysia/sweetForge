@@ -5277,6 +5277,19 @@ const selectedObj = objects.find((o)=>o.id === selectedId) || null;
                             return;
                           }
                           dragStartOffset.current = { x: e.clientX, y: e.clientY };
+                          // (v2.0.9) WINDOW CAPTURE LISTENERS — sama macam child
+                          // gizmo: jejak drag dari window supaya jari yang keluar
+                          // dari kotak objek tidak memutus drag di tengah.
+                          const winMove = (ev: PointerEvent) => handleObjPointerMove(ev as any);
+                          const winUp = (ev: PointerEvent) => {
+                            window.removeEventListener("pointermove", winMove, true);
+                            window.removeEventListener("pointerup", winUp, true);
+                            window.removeEventListener("pointercancel", winUp, true);
+                            handleObjPointerUp(ev as any);
+                          };
+                          window.addEventListener("pointermove", winMove, true);
+                          window.addEventListener("pointerup", winUp, true);
+                          window.addEventListener("pointercancel", winUp, true);
                         }}
                       />
                       </div>
@@ -5955,13 +5968,36 @@ const selectedObj = objects.find((o)=>o.id === selectedId) || null;
                               return;
                             }
                           } else {
-                            { (() => {
+                            // (v2.0.9) FIX PUNCA UTAMA: dulu IIFE mengira objek
+                            // dragStartTransform tetapi NILAI DIBUANG (statement
+                            // tanpa assignment) → dragStartTransform.current
+                            // kekal null/stale → handleObjPointerMove early-return
+                            // → anak panah move + titik scale gizmo CHILD (contoh
+                            // disc/tayar anak kereta) TIADA RESPON langsung.
+                            // Kini di-assign betul-betul.
+                            dragStartTransform.current = (() => {
                               const prC = (typeof wr === 'number' && isFinite(wr) ? wr : 0) - Number(child.transform.rot || 0);
                               const poC = rotateOffsetDeg(child.transform.x, child.transform.y, prC);
                               return { ...child.transform, ...handleData, _isChild: true, _parentX: wx - poC.x, _parentY: wy - poC.y, _parentRot: prC, _worldRot: wr } as any;
-                            })() }
+                            })();
                           }
                           dragStartOffset.current = { x: e.clientX, y: e.clientY };
+                          // (v2.0.9) WINDOW CAPTURE LISTENERS — drag gizmo dijejak
+                          // dari peringkat window (capture phase): jari boleh
+                          // keluar dari objek/kanvas separuh jalan tanpa drag
+                          // "mati". handleObjPointerMove hanya guna e.clientX/Y +
+                          // flag guard; handleObjPointerUp idempotent → selamat
+                          // dipanggil dengan PointerEvent native.
+                          const winMove = (ev: PointerEvent) => handleObjPointerMove(ev as any);
+                          const winUp = (ev: PointerEvent) => {
+                            window.removeEventListener("pointermove", winMove, true);
+                            window.removeEventListener("pointerup", winUp, true);
+                            window.removeEventListener("pointercancel", winUp, true);
+                            handleObjPointerUp(ev as any);
+                          };
+                          window.addEventListener("pointermove", winMove, true);
+                          window.addEventListener("pointerup", winUp, true);
+                          window.addEventListener("pointercancel", winUp, true);
                         }}
                       />
                       </div>
