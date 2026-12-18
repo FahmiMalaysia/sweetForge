@@ -178,7 +178,7 @@ import { normalizeGameSettings, type GameSettings } from "./game-settings/types"
 import { normalizeGameLocalization, resolveInitialGameLocale, translateGameText } from "@/lib/gameI18n";
 import { buildGamePackage, stringifyGamePackage } from "@/lib/gamePackage";
 import { collectAssetUsage } from "@/lib/assetUsage";
-import { applyAnchor, computeDevicePreviewRegion, computeVisibleRegionSimple, syncAnchorsToRuntime, DEVICE_PRESETS } from "@/lib/anchorUtils";
+import { applyAnchor, computeDevicePreviewRegion, computeVisibleRegionSimple, getAnchorScaleOffsetDelta, isAnchored, syncAnchorsToRuntime, DEVICE_PRESETS } from "@/lib/anchorUtils";
 import { HierarchyPanel } from "./panels/HierarchyPanel";
 import { PluginFinderPopup } from "./panels/PluginFinderPopup";
 import { initializePlugins, shutdownPlugins, setEngineStateProvider } from "@/lib/plugins/registry";
@@ -3913,6 +3913,24 @@ const selectedObj = objects.find((o)=>o.id === selectedId) || null;
       }
     }
   };
+  const scalePositionOffsetDelta = (
+    st: any,
+    nextSX: number,
+    nextSY: number,
+    worldDx: number,
+    worldDy: number,
+  ) => {
+    // Anchored child x/y are screen-anchor offsets (applyAnchor resolves them
+    // directly in world space), not parent-local coordinates. For free children
+    // the normal inverse-parent-rotation conversion still applies.
+    if (isAnchored(st.anchor, !!st.ui)) {
+      return getAnchorScaleOffsetDelta(st, nextSX, nextSY, { x: worldDx, y: worldDy });
+    }
+    return st._isChild
+      ? rotateOffsetDeg(worldDx, worldDy, -(st._parentRot || 0))
+      : { x: worldDx, y: worldDy };
+  };
+
   const handleObjPointerMove = (e: ReactPointerEvent<HTMLDivElement>) => {
     if (
       isDraggingCanvasObj.current &&
@@ -4007,19 +4025,11 @@ const selectedObj = objects.find((o)=>o.id === selectedId) || null;
         // Default: bebas — axis handle ubah axis dia sahaja, corner boleh stretch bebas.
         // Shift: lock aspect ratio supaya cube kekal cube, segi empat tepat kekal nisbah.
         const shiftKey = e.shiftKey;
-        // FIX (ANCHOR DRIFT): objek anchored (anchor tl..br, atau ui) dipaparkan
-        // pada display = anchorPoint + x + edgeCorrection(sX,sY). Bila saiz
-        // berubah, edgeCorrection turut berubah — jadi corner-scale handler
-        // yang SHIFT x/y (untuk kekalkan bucu bertentangan) menyebabkan
-        // display bergesar dua kali dan objek "terapung" dari tempat asal.
-        // Untuk objek anchored, x/y TIDAK disentuh semasa scale: anchored
-        // edge kekal terpaku dan objek membesar menjauhi anchor (perilaku
-        // sama seperti axis handles + semantik anchor CSS).
-        // (v2.0.11) anchoredScale DIBUANG: handle scale adalah kontrak visual —
-        // corner drag = corner bertentangan terpaku; edge drag = edge
-        // bertentangan terpaku. Dulu objek ber-anchor (ui/anchor != free)
-        // melangkau shift posisi → center kekal → kedua-dua corner bergerak
-        // (laporan: "kawal BR, TL yang bergerak").
+        // Anchor-aware resize: applyAnchor juga mengalihkan pusat paparan
+        // sebanyak setengah perubahan saiz untuk anchor tepi dan UI/free.
+        // scalePositionOffsetDelta menolak kesan itu daripada perubahan x/y,
+        // supaya hanya corner/edge yang diseret bergerak dan titik lawannya
+        // kekal di tempat — tanpa mengubah offset anchor secara berganda.
         if (st._scaleAxis) {
           // SCALE BY AXIS — INDEPENDENT (fix bug lama: Y handle ubah sX juga).
           // Sekarang: Y handle hanya ubah sY, X handle hanya ubah sX.
@@ -4046,21 +4056,20 @@ const selectedObj = objects.find((o)=>o.id === selectedId) || null;
             const dMagX = Math.abs(newSX) - Math.abs(st.sX);
             // Lock-ratio: Y turut berubah — tiada info arah Y untuk X handle →
             // default +1 (ke bawah, sama seperti corner BR).
-            const dMagYlock = shiftKey ? Math.abs(st.sX) !== 0
-              ? (Math.abs(newSX) / Math.abs(st.sX) - 1) * Math.abs(st.sY)
-              : 0 : 0;
+            const lockedSY = shiftKey
+              ? Math.max(5, Math.abs(st.sY) * (st.sX !== 0 ? newSX / st.sX : 1)) * (st.sY < 0 ? -1 : 1)
+              : st.sY;
+            const dMagYlock = shiftKey ? Math.abs(lockedSY) - Math.abs(st.sY) : 0;
             const dcxL = (dMagX / 2) * sideSignX;
             const dcyL = (dMagYlock / 2);
             const wdxE = dcxL * Math.cos(angle) - dcyL * Math.sin(angle);
             const wdyE = dcxL * Math.sin(angle) + dcyL * Math.cos(angle);
-            const pdXE = st._isChild ? rotateOffsetDeg(wdxE, wdyE, -(st._parentRot || 0)) : { x: wdxE, y: wdyE };
+            const pdXE = scalePositionOffsetDelta(st, newSX, lockedSY, wdxE, wdyE);
             if (objTFrameId.current) cancelAnimationFrame(objTFrameId.current);
             objTFrameId.current = requestAnimationFrame(() => {
               if (shiftKey) {
                 // FIX (M1): Guard against divide-by-zero when st.sX === 0 (Infinity / NaN).
-                const ratio = st.sX !== 0 ? newSX / st.sX : 1;
-                let newSY = Math.max(5, Math.abs(st.sY) * ratio) * (st.sY < 0 ? -1 : 1);
-                updateTransform({ x: st.x + pdXE.x, y: st.y + pdXE.y, sX: newSX, sY: newSY });
+                updateTransform({ x: st.x + pdXE.x, y: st.y + pdXE.y, sX: newSX, sY: lockedSY });
               } else {
                 updateTransform({ x: st.x + pdXE.x, y: st.y + pdXE.y, sX: newSX });
               }
@@ -4074,21 +4083,20 @@ const selectedObj = objects.find((o)=>o.id === selectedId) || null;
             // (v2.0.11) EDGE-ANCHORED SHIFT — sama seperti branch X (lihat atas).
             const sideSignY = st._scaleSide === "bottom" ? 1 : -1;
             const dMagY = Math.abs(newSY) - Math.abs(st.sY);
-            const dMagXlock = shiftKey ? Math.abs(st.sY) !== 0
-              ? (Math.abs(newSY) / Math.abs(st.sY) - 1) * Math.abs(st.sX)
-              : 0 : 0;
+            const lockedSX = shiftKey
+              ? Math.max(5, Math.abs(st.sX) * (st.sY !== 0 ? newSY / st.sY : 1)) * (st.sX < 0 ? -1 : 1)
+              : st.sX;
+            const dMagXlock = shiftKey ? Math.abs(lockedSX) - Math.abs(st.sX) : 0;
             const dcyL = (dMagY / 2) * sideSignY;
             const dcxL = (dMagXlock / 2);
             const wdxE = dcxL * Math.cos(angle) - dcyL * Math.sin(angle);
             const wdyE = dcxL * Math.sin(angle) + dcyL * Math.cos(angle);
-            const pdYE = st._isChild ? rotateOffsetDeg(wdxE, wdyE, -(st._parentRot || 0)) : { x: wdxE, y: wdyE };
+            const pdYE = scalePositionOffsetDelta(st, lockedSX, newSY, wdxE, wdyE);
             if (objTFrameId.current) cancelAnimationFrame(objTFrameId.current);
             objTFrameId.current = requestAnimationFrame(() => {
               if (shiftKey) {
                 // FIX (M1): Guard against divide-by-zero when st.sY === 0.
-                const ratio = st.sY !== 0 ? newSY / st.sY : 1;
-                let newSX = Math.max(5, Math.abs(st.sX) * ratio) * (st.sX < 0 ? -1 : 1);
-                updateTransform({ x: st.x + pdYE.x, y: st.y + pdYE.y, sX: newSX, sY: newSY });
+                updateTransform({ x: st.x + pdYE.x, y: st.y + pdYE.y, sX: lockedSX, sY: newSY });
               } else {
                 updateTransform({ x: st.x + pdYE.x, y: st.y + pdYE.y, sY: newSY });
               }
@@ -4113,17 +4121,19 @@ const selectedObj = objects.find((o)=>o.id === selectedId) || null;
             const MAX_SCALE = startSize * 10;
             if (newSize > MAX_SCALE) newSize = MAX_SCALE;
             newSize = snapScaleMag(newSize);
-            const delta = newSize - startSize;
-            const dcx = (delta / 2) * signX;
-            const dcy = (delta / 2) * signY;
+            // Use each axis' actual size delta (the starting object need not be
+            // square) so the opposite corner stays fixed even on first lock.
+            const deltaSX = newSize - Math.abs(st.sX);
+            const deltaSY = newSize - Math.abs(st.sY);
+            const dcx = (deltaSX / 2) * signX;
+            const dcy = (deltaSY / 2) * signY;
             const radPos = ((st._worldRot ?? st.rot) * Math.PI) / 180;
             const wdx = dcx * Math.cos(radPos) - dcy * Math.sin(radPos);
             const wdy = dcx * Math.sin(radPos) + dcy * Math.cos(radPos);
-            // v2.0.2 ORBIT: untuk child, delta dunia → local ikut putaran parent.
-            const pdE = st._isChild ? rotateOffsetDeg(wdx, wdy, -(st._parentRot || 0)) : { x: wdx, y: wdy };
             // Preserve sign untuk flip
             const finalSX = newSize * (st.sX < 0 ? -1 : 1);
             const finalSY = newSize * (st.sY < 0 ? -1 : 1);
+            const pdE = scalePositionOffsetDelta(st, finalSX, finalSY, wdx, wdy);
             if (objTFrameId.current) cancelAnimationFrame(objTFrameId.current);
             objTFrameId.current = requestAnimationFrame(() => {
               // (v2.0.11) Corner drag SENTIASA anchor corner bertentangan —
@@ -4157,7 +4167,7 @@ const selectedObj = objects.find((o)=>o.id === selectedId) || null;
             const wdx = dcx * Math.cos(radPos) - dcy * Math.sin(radPos);
             const wdy = dcx * Math.sin(radPos) + dcy * Math.cos(radPos);
             // v2.0.2 ORBIT: untuk child, delta dunia → local ikut putaran parent.
-            const pdF = st._isChild ? rotateOffsetDeg(wdx, wdy, -(st._parentRot || 0)) : { x: wdx, y: wdy };
+            const pdF = scalePositionOffsetDelta(st, newSX, newSY, wdx, wdy);
             if (objTFrameId.current) cancelAnimationFrame(objTFrameId.current);
             objTFrameId.current = requestAnimationFrame(() => {
               // (v2.0.11) Corner drag SENTIASA anchor corner bertentangan.

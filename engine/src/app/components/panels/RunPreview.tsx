@@ -39,7 +39,7 @@ import type { RunState } from "@/lib/useScriptRunner";
 // SEDIA ADA pada kedudukan DISPLAY. Ini memastikan collision detection,
 // camera follow, scripts dan render semua berada pada koordinat YANG SAMA —
 // fix bug "collision tak real bila guna anchor + device ratio lain".
-import { flattenWithWorldTransform, computeParallaxFactors, applyRenderInterpolation } from "@/lib/childUtils";
+import { flattenWithWorldTransform, computeParallaxFactors, applyRenderInterpolation, rotateOffsetDeg } from "@/lib/childUtils";
 import { getWheelDebugInfo, physicsColliderOutline } from "@/lib/physicsWorld";
 import { WheelTravelGizmo } from "../WheelTravelGizmo";
 import { TilemapView } from "../TilemapView";
@@ -1310,31 +1310,49 @@ export function RunPreview({
               const chassisObj = objByIdMap.get(info.chassisId);
               if (!chassisFrame || !chassisObj || hiddenObjectIds.has(info.wheelId)) return null;
               const chassisColl = chassisObj.components?.find((c: any) => c.type === "collision");
-              // Pusat badan fizik kereta = kedudukan dunia + offset collider.
-              const bx = chassisFrame.x + Number(chassisColl?.offsetX || 0);
-              const by = chassisFrame.y + Number(chassisColl?.offsetY || 0);
+              // physicsWorld places the body origin at transform + collider offset
+              // in the parent frame. Rotate the offset by parentRot so this
+              // debug pivot matches Box2D for wheels under rotated parents.
+              const chassisParentRot = chassisFrame.rotation - Number(chassisObj.transform?.rot || 0);
+              const chassisOffset = rotateOffsetDeg(
+                Number(chassisColl?.offsetX || 0),
+                Number(chassisColl?.offsetY || 0),
+                chassisParentRot,
+              );
+              const bx = chassisFrame.x + chassisOffset.x;
+              const by = chassisFrame.y + chassisOffset.y;
               const rad = (chassisFrame.rotation * Math.PI) / 180;
               const cosR = Math.cos(rad), sinR = Math.sin(rad);
               const ax = bx + cosR * info.restX - sinR * info.restY;
               const ay = by + sinR * info.restX + cosR * info.restY;
-              const pf = sharedParallax.get(info.wheelId) || { x: 1, y: 1 };
-              // Di mana objek tayar DILUKIS (pusat collidernya) — untuk
-              // dibandingkan dengan kedudukan badan fizik (titik).
+              const chassisPf = sharedParallax.get(info.chassisId) || { x: 1, y: 1 };
+              const wheelPf = sharedParallax.get(info.wheelId) || { x: 1, y: 1 };
+              // Di mana objek tayar DILUKIS (pusat collidernya) — faktor
+              // parallax roda boleh berbeza daripada chassis, jadi titik
+              // rujukan dan titik visual mesti guna frame kamera masing-masing.
               const wheelFrame = worldFrameByIdMap.get(info.wheelId);
               const wheelObj = objByIdMap.get(info.wheelId);
               const wheelColl = wheelObj?.components?.find((c: any) => c.type === "collision");
-              const toScreenX = (wxv: number) => logicalSize.w / 2 + wxv - cam.x * pf.x - (cam._shakeOffsetX || 0);
-              const toScreenY = (wyv: number) => logicalSize.h / 2 + wyv - cam.y * pf.y - (cam._shakeOffsetY || 0);
+              const wheelParentRot = wheelFrame && wheelObj
+                ? wheelFrame.rotation - Number(wheelObj.transform?.rot || 0)
+                : 0;
+              const wheelOffset = rotateOffsetDeg(
+                Number(wheelColl?.offsetX || 0),
+                Number(wheelColl?.offsetY || 0),
+                wheelParentRot,
+              );
+              const toScreenX = (wxv: number, pf: { x: number; y: number }) => logicalSize.w / 2 + wxv - cam.x * pf.x - (cam._shakeOffsetX || 0);
+              const toScreenY = (wyv: number, pf: { x: number; y: number }) => logicalSize.h / 2 + wyv - cam.y * pf.y - (cam._shakeOffsetY || 0);
               return (
                 <WheelTravelGizmo
                   key={`wheel-debug-${info.wheelId}`}
                   caption={`${wheelObj?.name || info.wheelId} → ${chassisObj.name || info.chassisId}`}
                   rendered={wheelFrame ? {
-                    x: toScreenX(wheelFrame.x + Number(wheelColl?.offsetX || 0)),
-                    y: toScreenY(wheelFrame.y + Number(wheelColl?.offsetY || 0)),
+                    x: toScreenX(wheelFrame.x + wheelOffset.x, wheelPf),
+                    y: toScreenY(wheelFrame.y + wheelOffset.y, wheelPf),
                   } : null}
-                  x={toScreenX(ax)}
-                  y={toScreenY(ay)}
+                  x={toScreenX(ax, chassisPf)}
+                  y={toScreenY(ay, chassisPf)}
                   rotation={chassisFrame.rotation}
                   frame={{
                     mode: info.mode,
@@ -1404,35 +1422,52 @@ export function RunPreview({
                   </>
                 );
               })()}
-              {/* Camera target indicator — tunjuk di mana camera sepatutnya focus
-                  (player + offset). FIX (CAMERA LINES BUG): this ignored the
-                  "Camera Frame" setting — now gated by showCameraLines so OFF
-                  hides the yellow target circle + label too. */}
+              {/* Camera target diagnostic: show the target's ACTUAL rendered
+                  screen position, not its raw local transform. This works for
+                  nested targets and exposes camera limits/offset/smoothing as
+                  a visible gap from the screen-centre crosshair. */}
               {previewMode === "debugrun" && showCameraLines && (() => {
-                const cam = runStateRef.current.camera;
-                if (!cam.targetId) return null;
-                const target = runObjects.find(o => o.id === cam.targetId);
-                if (!target) return null;
-                // Camera target = player - offset (lihat physics tick logic)
-                const camTargetX = target.transform.x - (cam.offsetX || 0);
-                const camTargetY = target.transform.y - (cam.offsetY || 0);
-                // Convert ke screen coords (relative ke canvas)
-                const screenX = logicalSize.w / 2 + camTargetX - cam.x;
-                const screenY = logicalSize.h / 2 + camTargetY - cam.y;
+                const cam = runStateRef.current.camera || { x: 0, y: 0 };
+                const centerX = logicalSize.w / 2;
+                const centerY = logicalSize.h / 2;
+                if (!cam.targetId) {
+                  return (
+                    <div
+                      className="absolute pointer-events-none z-[2147483000] text-[9px] text-amber-300 font-mono bg-black/70 px-1 rounded"
+                      style={{ top: centerY + 4, left: centerX + 4 }}
+                    >
+                      CAMERA FOLLOW OFF
+                    </div>
+                  );
+                }
+                const targetFrame = worldFrameByIdMap.get(cam.targetId);
+                const target = objByIdMap.get(cam.targetId);
+                if (!targetFrame || !target) return null;
+                const targetParallax = sharedParallax.get(cam.targetId) || { x: 1, y: 1 };
+                const screenSpace = !!targetFrame.isUI;
+                const screenX = centerX + targetFrame.x - (screenSpace ? 0 : Number(cam.x || 0) * targetParallax.x) - (screenSpace ? 0 : Number(cam._shakeOffsetX || 0));
+                const screenY = centerY + targetFrame.y - (screenSpace ? 0 : Number(cam.y || 0) * targetParallax.y) - (screenSpace ? 0 : Number(cam._shakeOffsetY || 0));
+                const dx = screenX - centerX;
+                const dy = screenY - centerY;
+                const length = Math.hypot(dx, dy);
+                const angle = Math.atan2(dy, dx) * 180 / Math.PI;
                 return (
                   <>
+                    {length > 2 && (
+                      <div
+                        className="absolute pointer-events-none z-[2147482999] bg-yellow-300/80"
+                        style={{ left: centerX, top: centerY, width: length, height: 1, transformOrigin: "0 50%", transform: `rotate(${angle}deg)` }}
+                      />
+                    )}
                     <div
                       className="absolute w-4 h-4 border-2 border-yellow-400 rounded-full pointer-events-none z-[2147483000]"
-                      style={{
-                        left: screenX - 8,
-                        top: screenY - 8,
-                      }}
+                      style={{ left: screenX - 8, top: screenY - 8 }}
                     />
                     <div
-                      className="absolute pointer-events-none z-[2147483000] text-[9px] text-yellow-400 font-mono bg-black/60 px-1 rounded whitespace-nowrap"
+                      className="absolute pointer-events-none z-[2147483000] text-[9px] text-yellow-400 font-mono bg-black/70 px-1 rounded whitespace-nowrap"
                       style={{ top: screenY + 8, left: screenX + 8 }}
                     >
-                      CAM TARGET ({camTargetX}, {camTargetY})
+                      FOLLOW {target.name} · Δ({dx.toFixed(1)}, {dy.toFixed(1)})
                     </div>
                   </>
                 );
@@ -1541,7 +1576,18 @@ export function RunPreview({
               .filter((c) => c.type === "script")
               .flatMap((c) => ((c as ScriptComponent).localVars || []).filter((v) => v.logToConsole).map((v) => ({ objName: obj.name, objId: obj.id, v }))),
           );
-          const errList = runtimeErrors || [];
+          // Coordinate diagnostic only: UI Layer opts an object into screen-space
+          // layout, where (0,0) is not the world origin at canvas centre. Keep
+          // this as a Debug Run warning; never rewrite transforms or runtime state.
+          const uiLayerWarnings = flatAll
+            .filter((item: any) => item.obj?.transform?.ui === true && !hiddenObjectIds.has(item.obj.id))
+            .map((item: any) => ({
+              type: "warn" as const,
+              time: 0,
+              count: 1,
+              msg: `UI Layer ON on “${item.obj.name || item.obj.id}”: position uses screen-space coordinates, so (0, 0) is not the world centre. If this is a gameplay object, turn UI Layer off.`,
+            }));
+          const errList = [...(runtimeErrors || []), ...uiLayerWarnings];
           const errMsgSet = new Set(errList.map((e) => e.msg));
           // Elak papar mesej ralat yang sama 2 kali (sekali dalam kad ERR/WARN, sekali lagi dalam debugLogs)
           const cleanLogs = debugLogs.filter((l) => !errMsgSet.has(l.msg));

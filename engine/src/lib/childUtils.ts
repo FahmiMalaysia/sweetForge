@@ -319,6 +319,17 @@ export function flattenWithWorldTransform(
   return result;
 }
 
+/**
+ * Resolve the exact world frame rendered for an object this frame. Camera
+ * follow and debug overlays must use the same parent-chain composition and
+ * physics interpolation as the renderer; stale `_pwx` stamps are pre-step.
+ */
+export function getInterpolatedWorldFrame(objects: RenderObject[], objectId: string): any | null {
+  if (!objectId) return null;
+  const frames = applyRenderInterpolation(flattenWithWorldTransform(objects));
+  return frames.find((frame) => frame.obj?.id === objectId) || null;
+}
+
 /** Add child to parent object. Returns new parent with child added. */
 export function addChildToParent(parent: RenderObject, child: RenderObject): RenderObject {
   child.parentId = parent.id;

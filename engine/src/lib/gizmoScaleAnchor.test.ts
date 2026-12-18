@@ -1,18 +1,12 @@
 /**
- * GIZMO SCALE ANCHOR CONTRACT (v2.0.11) — laporan pengguna:
- * "kawal titik kanan bawah, yang bergerak malah titik kiri atas — salah".
+ * Gizmo scale regression coverage.
  *
- * PUNCA (2 lapis): (1) `anchoredScale` melangkau shift posisi untuk objek
- * ber-anchor → center kekal → KEDUA-DUA corner bergerak serentak;
- * (2) delta guna signed (newS − st.s) yang terbalik arah bagi objek flip.
- *
- * KONTRAK: drag corner C → corner BERTENTANGAN kekal tepat di tempatnya
- * (drift = 0), corner yang dikawal mengikut jari — TIDAK KIRA anchor, rotasi
- * objek, rotasi parent (child), atau flip. Formula handler direplikasi
- * 1-dengan-1 di sini; kalau handler diubah tanpa update test ini, kontrak
- * terbuka semula secara sengaja.
+ * The editor must keep the opposite corner fixed for anchored and free objects;
+ * signed scales, object rotation, and parent rotation must not reverse the
+ * resize. Anchored offset behavior is tested against applyAnchor below.
  */
 import { describe, it, expect } from "vitest";
+import { applyAnchor, fullLogicalRegion, getAnchorScaleOffsetDelta } from "./anchorUtils";
 
 function rot(x: number, y: number, deg: number): [number, number] {
   const r = (deg * Math.PI) / 180, c = Math.cos(r), s = Math.sin(r);
@@ -26,7 +20,7 @@ const OPP: Record<string, [number, number]> = {
   br: [-1, -1], tl: [1, 1], tr: [-1, 1], bl: [1, -1],
 };
 
-/** Replika eksak logik handler corner free-scale (GameEngineApp v2.0.11). */
+/** Simulate free-object corner geometry across rotation, child frames, and flips. */
 function simulateCornerDrag(
   startSX: number, startSY: number, worldRot: number, parentRot: number,
   isChild: boolean, corner: string, ldx: number, ldy: number,
@@ -66,6 +60,52 @@ function simulateCornerDrag(
   const moved = Math.abs(newSX) - Math.abs(startSX) + (Math.abs(newSY) - Math.abs(startSY));
   return { drift, moved };
 }
+
+describe("anchored gizmo scale offsets", () => {
+  const region = fullLogicalRegion({ w: 800, h: 600 });
+  const corners = ["br", "bl", "tr", "tl"] as const;
+  const anchors = ["tl", "tc", "tr", "ml", "mc", "mr", "bl", "bc", "br"] as const;
+
+  for (const anchor of anchors) {
+    for (const corner of corners) {
+      it(`${anchor} anchor + ${corner} handle keeps the opposite corner still`, () => {
+        const start = { x: 13, y: -9, sX: 40, sY: 30, rot: 0, anchor };
+        const signX = corner === "br" || corner === "tr" ? 1 : -1;
+        const signY = corner === "br" || corner === "bl" ? 1 : -1;
+        const nextSX = 52;
+        const nextSY = 38;
+        const desiredCenterDelta = {
+          x: ((nextSX - start.sX) / 2) * signX,
+          y: ((nextSY - start.sY) / 2) * signY,
+        };
+        const offsetDelta = getAnchorScaleOffsetDelta(start, nextSX, nextSY, desiredCenterDelta);
+        const before = applyAnchor(start, region, { w: 800, h: 600 });
+        const after = applyAnchor({
+          ...start,
+          x: start.x + offsetDelta.x,
+          y: start.y + offsetDelta.y,
+          sX: nextSX,
+          sY: nextSY,
+        }, region, { w: 800, h: 600 });
+        const oppositeX = (corner === "br" || corner === "tr") ? -1 : 1;
+        const oppositeY = (corner === "br" || corner === "bl") ? -1 : 1;
+        const beforeOpp = [before.x + oppositeX * start.sX / 2, before.y + oppositeY * start.sY / 2];
+        const afterOpp = [after.x + oppositeX * nextSX / 2, after.y + oppositeY * nextSY / 2];
+        expect(afterOpp[0]).toBeCloseTo(beforeOpp[0], 8);
+        expect(afterOpp[1]).toBeCloseTo(beforeOpp[1], 8);
+      });
+    }
+  }
+
+  it("UI/free uses the same top-left layout correction as the runtime", () => {
+    const start = { x: 13, y: 9, sX: 40, sY: 30, rot: 0, anchor: "free" as const, ui: true };
+    const nextSX = 52, nextSY = 38;
+    const desired = { x: 6, y: 4 };
+    const delta = getAnchorScaleOffsetDelta(start, nextSX, nextSY, desired);
+    expect(delta.x).toBe(0);
+    expect(delta.y).toBe(0);
+  });
+});
 
 describe("kontrak gizmo scale: corner drag → corner bertentangan kekal", () => {
   const cases: [string, number, number, number, number, boolean, string][] = [

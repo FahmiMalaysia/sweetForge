@@ -30,7 +30,7 @@ import {
   updateCamera,
 } from "../physicsTick";
 import { isPlanckOwned } from "../physicsWorld";
-import { composeChildWorld } from "../childUtils";
+import { getInterpolatedWorldFrame } from "../childUtils";
 import { byId } from "./helpers";
 import { fireCollisionEventsForContacts, type CollisionFireFn } from "./collisionEvents";
 import type { RuntimeState } from "./types";
@@ -99,18 +99,11 @@ export function applyPhysicsStep(
     console.error("[physicsStep] updateCamera error:", camErr);
     const target = state.camera.targetId ? byId(nextObjects, state.camera.targetId) : null;
     if (target) {
-      // WORLD-space target (same rule as updateCamera): instance children
-      // live at parentOffset + local — _pwx/_pwy stamped by flattenForCollision.
-      // v2.0.2 ORBIT: world = parent + R(parentRot)·local — sama dengan renderer.
-      const cw = composeChildWorld(
-        Number(target._pwx || 0),
-        Number(target._pwy || 0),
-        Number(target._pwrot || 0),
-        Number(target.transform.x || 0),
-        Number(target.transform.y || 0),
-      );
-      const desiredX = cw.x - Number(state.camera.offsetX || 0);
-      const desiredY = cw.y - Number(state.camera.offsetY || 0);
+      // Keep fallback parity with updateCamera: use the same interpolated
+      // parent-chain frame as rendering, not the stale pre-physics `_pwx` stamp.
+      const targetFrame = getInterpolatedWorldFrame(nextObjects, state.camera.targetId);
+      const desiredX = Number(targetFrame?.worldX ?? target.transform.x ?? 0) - Number(state.camera.offsetX || 0);
+      const desiredY = Number(targetFrame?.worldY ?? target.transform.y ?? 0) - Number(state.camera.offsetY || 0);
       const smooth = Number(state.camera.smooth || 0);
       if (smooth > 0) {
         const factor = 1.0 - Math.pow(0.5, dt * Math.max(1, 11 - smooth) * 2);
