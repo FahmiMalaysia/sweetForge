@@ -4015,7 +4015,11 @@ const selectedObj = objects.find((o)=>o.id === selectedId) || null;
         // Untuk objek anchored, x/y TIDAK disentuh semasa scale: anchored
         // edge kekal terpaku dan objek membesar menjauhi anchor (perilaku
         // sama seperti axis handles + semantik anchor CSS).
-        const anchoredScale = !!(st.ui || (st.anchor && st.anchor !== "free" && st.anchor !== "stretch"));
+        // (v2.0.11) anchoredScale DIBUANG: handle scale adalah kontrak visual —
+        // corner drag = corner bertentangan terpaku; edge drag = edge
+        // bertentangan terpaku. Dulu objek ber-anchor (ui/anchor != free)
+        // melangkau shift posisi → center kekal → kedua-dua corner bergerak
+        // (laporan: "kawal BR, TL yang bergerak").
         if (st._scaleAxis) {
           // SCALE BY AXIS — INDEPENDENT (fix bug lama: Y handle ubah sX juga).
           // Sekarang: Y handle hanya ubah sY, X handle hanya ubah sX.
@@ -4036,15 +4040,29 @@ const selectedObj = objects.find((o)=>o.id === selectedId) || null;
             const signedDelta = st._scaleSide === "left" ? -localDx : localDx;
             let newSX = Math.max(5, Math.min(MAX_X, Math.abs(st.sX) + signedDelta));
             newSX = snapScaleMag(newSX) * (st.sX < 0 ? -1 : 1);
+            // (v2.0.11) EDGE-ANCHORED SHIFT: edge bertentangan kekal di tempat —
+            // center beranjak delta/2 sepanjang paksi (magnitude → flip-safe).
+            const sideSignX = st._scaleSide === "right" ? 1 : -1;
+            const dMagX = Math.abs(newSX) - Math.abs(st.sX);
+            // Lock-ratio: Y turut berubah — tiada info arah Y untuk X handle →
+            // default +1 (ke bawah, sama seperti corner BR).
+            const dMagYlock = shiftKey ? Math.abs(st.sX) !== 0
+              ? (Math.abs(newSX) / Math.abs(st.sX) - 1) * Math.abs(st.sY)
+              : 0 : 0;
+            const dcxL = (dMagX / 2) * sideSignX;
+            const dcyL = (dMagYlock / 2);
+            const wdxE = dcxL * Math.cos(angle) - dcyL * Math.sin(angle);
+            const wdyE = dcxL * Math.sin(angle) + dcyL * Math.cos(angle);
+            const pdXE = st._isChild ? rotateOffsetDeg(wdxE, wdyE, -(st._parentRot || 0)) : { x: wdxE, y: wdyE };
             if (objTFrameId.current) cancelAnimationFrame(objTFrameId.current);
             objTFrameId.current = requestAnimationFrame(() => {
               if (shiftKey) {
                 // FIX (M1): Guard against divide-by-zero when st.sX === 0 (Infinity / NaN).
                 const ratio = st.sX !== 0 ? newSX / st.sX : 1;
                 let newSY = Math.max(5, Math.abs(st.sY) * ratio) * (st.sY < 0 ? -1 : 1);
-                updateTransform({ sX: newSX, sY: newSY });
+                updateTransform({ x: st.x + pdXE.x, y: st.y + pdXE.y, sX: newSX, sY: newSY });
               } else {
-                updateTransform({ sX: newSX });
+                updateTransform({ x: st.x + pdXE.x, y: st.y + pdXE.y, sX: newSX });
               }
             });
           } else if (st._scaleAxis === "y") {
@@ -4053,15 +4071,26 @@ const selectedObj = objects.find((o)=>o.id === selectedId) || null;
             const signedDeltaY = st._scaleSide === "top" ? -localDy : localDy;
             let newSY = Math.max(5, Math.min(MAX_Y, Math.abs(st.sY) + signedDeltaY));
             newSY = snapScaleMag(newSY) * (st.sY < 0 ? -1 : 1);
+            // (v2.0.11) EDGE-ANCHORED SHIFT — sama seperti branch X (lihat atas).
+            const sideSignY = st._scaleSide === "bottom" ? 1 : -1;
+            const dMagY = Math.abs(newSY) - Math.abs(st.sY);
+            const dMagXlock = shiftKey ? Math.abs(st.sY) !== 0
+              ? (Math.abs(newSY) / Math.abs(st.sY) - 1) * Math.abs(st.sX)
+              : 0 : 0;
+            const dcyL = (dMagY / 2) * sideSignY;
+            const dcxL = (dMagXlock / 2);
+            const wdxE = dcxL * Math.cos(angle) - dcyL * Math.sin(angle);
+            const wdyE = dcxL * Math.sin(angle) + dcyL * Math.cos(angle);
+            const pdYE = st._isChild ? rotateOffsetDeg(wdxE, wdyE, -(st._parentRot || 0)) : { x: wdxE, y: wdyE };
             if (objTFrameId.current) cancelAnimationFrame(objTFrameId.current);
             objTFrameId.current = requestAnimationFrame(() => {
               if (shiftKey) {
                 // FIX (M1): Guard against divide-by-zero when st.sY === 0.
                 const ratio = st.sY !== 0 ? newSY / st.sY : 1;
                 let newSX = Math.max(5, Math.abs(st.sX) * ratio) * (st.sX < 0 ? -1 : 1);
-                updateTransform({ sX: newSX, sY: newSY });
+                updateTransform({ x: st.x + pdYE.x, y: st.y + pdYE.y, sX: newSX, sY: newSY });
               } else {
-                updateTransform({ sY: newSY });
+                updateTransform({ x: st.x + pdYE.x, y: st.y + pdYE.y, sY: newSY });
               }
             });
           }
@@ -4097,17 +4126,14 @@ const selectedObj = objects.find((o)=>o.id === selectedId) || null;
             const finalSY = newSize * (st.sY < 0 ? -1 : 1);
             if (objTFrameId.current) cancelAnimationFrame(objTFrameId.current);
             objTFrameId.current = requestAnimationFrame(() => {
-              if (anchoredScale) {
-                // Anchored: x/y kekal — anchored edge terpaku, tiada drift.
-                updateTransform({ sX: finalSX, sY: finalSY });
-              } else {
-                updateTransform({
-                  x: st.x + pdE.x,
-                  y: st.y + pdE.y,
-                  sX: finalSX,
-                  sY: finalSY,
-                });
-              }
+              // (v2.0.11) Corner drag SENTIASA anchor corner bertentangan —
+              // walaupun objek ber-anchor/ui (handle menang atas anchor).
+              updateTransform({
+                x: st.x + pdE.x,
+                y: st.y + pdE.y,
+                sX: finalSX,
+                sY: finalSY,
+              });
             });
           } else {
             // FREE corner scale — sX & sY independent
@@ -4119,10 +4145,11 @@ const selectedObj = objects.find((o)=>o.id === selectedId) || null;
             const MAX = 5000;
             const newSX = Math.min(MAX, snapScaleMag(newSXRaw)) * (st.sX < 0 ? -1 : 1);
             const newSY = Math.min(MAX, snapScaleMag(newSYRaw)) * (st.sY < 0 ? -1 : 1);
-            // Position shift: pusat kekal pada spot asal, hanya saiz berubah
-            // (simpler & predictable untuk corner free scale)
-            const deltaSX = newSX - st.sX;
-            const deltaSY = newSY - st.sY;
+            // (v2.0.11) Position shift = corner-anchor MAGNITUDE delta (flip-safe:
+            // dulu newSX − st.sX membawa tanda flip → arah shift terbalik bagi
+            // objek terflip).
+            const deltaSX = Math.abs(newSX) - startSX;
+            const deltaSY = Math.abs(newSY) - startSY;
             const dcx = (deltaSX / 2) * signX;
             const dcy = (deltaSY / 2) * signY;
             // FIX (H1): Use world rotation for child objects.
@@ -4133,17 +4160,13 @@ const selectedObj = objects.find((o)=>o.id === selectedId) || null;
             const pdF = st._isChild ? rotateOffsetDeg(wdx, wdy, -(st._parentRot || 0)) : { x: wdx, y: wdy };
             if (objTFrameId.current) cancelAnimationFrame(objTFrameId.current);
             objTFrameId.current = requestAnimationFrame(() => {
-              if (anchoredScale) {
-                // Anchored: x/y kekal — anchored edge terpaku, tiada drift.
-                updateTransform({ sX: newSX, sY: newSY });
-              } else {
-                updateTransform({
-                  x: st.x + pdF.x,
-                  y: st.y + pdF.y,
-                  sX: newSX,
-                  sY: newSY,
-                });
-              }
+              // (v2.0.11) Corner drag SENTIASA anchor corner bertentangan.
+              updateTransform({
+                x: st.x + pdF.x,
+                y: st.y + pdF.y,
+                sX: newSX,
+                sY: newSY,
+              });
             });
           }
         }
