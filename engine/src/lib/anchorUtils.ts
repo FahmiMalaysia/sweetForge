@@ -54,6 +54,41 @@ export function isAnchored(anchor: AnchorPreset | undefined, ui = false): boolea
   return ui || (anchor !== undefined && anchor !== "free");
 }
 
+/**
+ * Convert a desired display-centre movement during a resize into the authoring
+ * x/y offset change required by applyAnchor(). Edge anchors and UI/free objects
+ * already move their displayed centre as their half-size changes, so applying
+ * the usual free-object centre shift on top of that would make the gizmo drift.
+ */
+export function getAnchorScaleOffsetDelta(
+  transform: Pick<Transform, "anchor" | "ui" | "sX" | "sY">,
+  nextSX: number,
+  nextSY: number,
+  desiredCenterDelta: { x: number; y: number },
+): { x: number; y: number } {
+  const anchor = transform.anchor || "free";
+  const oldSX = Math.abs(finite(transform.sX));
+  const oldSY = Math.abs(finite(transform.sY));
+  const dx = Math.abs(finite(nextSX)) - oldSX;
+  const dy = Math.abs(finite(nextSY)) - oldSY;
+
+  let correctionX = 0;
+  let correctionY = 0;
+  if (anchor === "free" && transform.ui) {
+    correctionX = dx / 2;
+    correctionY = dy / 2;
+  } else if (anchor !== "free" && anchor !== "stretch") {
+    const norm = getAnchorNorm(anchor);
+    correctionX = norm.x === 0 ? dx / 2 : norm.x === 1 ? -dx / 2 : 0;
+    correctionY = norm.y === 0 ? dy / 2 : norm.y === 1 ? -dy / 2 : 0;
+  }
+
+  return {
+    x: desiredCenterDelta.x - correctionX,
+    y: desiredCenterDelta.y - correctionY,
+  };
+}
+
 /** Return the centre-relative full logical canvas region. */
 export function fullLogicalRegion(logicalSize: { w: number; h: number }): VisibleRegion {
   const w = Math.max(0, finite(logicalSize.w));
