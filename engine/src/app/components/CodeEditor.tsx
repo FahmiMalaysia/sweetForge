@@ -10,6 +10,12 @@ import {
   extractUserFunctionNames,
   type Suggestion,
 } from "./AutocompletePopup";
+import {
+  SCRIPT_ALL_FUNCTIONS,
+  SCRIPT_EVENTS,
+  SCRIPT_GLOBALS,
+  SCRIPT_KEYWORDS,
+} from "@/lib/scriptApiRegistry";
 
 /**
  * CodeEditor — custom VS Code-style code editor.
@@ -27,59 +33,42 @@ import {
  */
 
 const KEYWORDS = new Set([
-  "on", "if", "elif", "else", "for", "while", "in", "range",
-  "and", "or", "not", "true", "false", "True", "False", "None", "self",
-  "break", "continue", "end",
-  "def", "return", "pass", "is",
+  ...SCRIPT_KEYWORDS,
+  "on", "true", "false", "self", "end",
 ]);
 
-const BUILTIN_FUNCS = new Set([
-  "set_var", "set_local", "set_text", "set_text_obj", "set_text_obj_by_id",
-  "set_text_align", "set_text_align_obj", "set_text_color", "set_text_color_obj",
-  "set_text_font", "set_text_font_obj", "set_text_size", "set_text_size_obj",
-  "set_text_opacity", "set_text_opacity_obj",
-  "style_text", "style_text_obj",
-  "set_sprite", "set_opacity",
-  "typewriter", "typewriter_obj", "pause_typewriter", "resume_typewriter", "stop_typewriter",
-  // String primitives
-  "string_char", "string_length", "string_slice", "string_find", "string_replace",
-  "string_upper", "string_lower", "string_concat", "string_split", "string_repeat",
-  "string_trim", "string_starts", "string_ends", "string_contains",
-  "transform", "transform_obj", "transform_obj_by_id",
-  "velocity", "velocity_obj", "velocity_obj_by_id", "get_velocity",
-  "camera_follow", "camera_set_offset", "camera_set", "camera_move", "camera_get", "camera_shake",
-  "destroy", "destroy_obj", "destroy_obj_by_id",
-  "create", "play_sound", "stop_sound", "pause_sound", "resume_sound", "set_volume", "loop_sound",
-  "save_ram", "load_ram", "save_storage", "load_storage",
-  "tr", "translate", "set_locale", "get_locale", "available_locales", "has_translation",
-  "load_scene", "wait", "print", "log", "print_debug", "clear_debug",
-  // Dynamic getters — baca VALUE dari object lain
-  "get_text", "get_position_x", "get_position_y", "get_velocity_x", "get_velocity_y",
-  "get_sprite_url", "get_color", "get_opacity", "get_rotation", "get_scale_x", "get_scale_y",
-  "get_z", "get_name", "get_id", "get_text_color", "get_text_size", "get_text_font",
-  "get_text_align", "has_component",
-  // Math
-  "abs", "min", "max", "int", "float", "str", "len",
-  "random", "random_int", "random_choice",
-  "sin", "cos", "tan", "asin", "acos", "atan", "atan2",
-  "sqrt", "pow", "exp", "log", "log10",
-  "floor", "ceil", "round", "sign",
-  "clamp", "lerp", "dist",
-  "range", "sum", "avg", "sorted", "reversed",
-  "keys", "values", "type",
-  // Object queries
-  "get_prop", "find_obj", "find_obj_by_id", "obj_exists", "obj_count", "collide_with",
+export const BUILTIN_FUNCS = new Set<string>(
+  SCRIPT_ALL_FUNCTIONS.map((fn) => fn.name),
+);
+
+const EVENT_NAMES = new Set<string>(
+  SCRIPT_EVENTS.map((ev) => ev.name),
+);
+
+const BUILTIN_VARS = new Set<string>([
+  ...SCRIPT_GLOBALS.filter((g) => !g.name.startsWith("_")).map((g) => g.name),
+  "joystick_x",
+  "joystick_y",
 ]);
 
 type Token = {
-  type: "comment" | "string" | "number" | "keyword" | "func" | "ident" | "var" | "op" | "punct" | "whitespace";
+  type: "comment" | "string" | "number" | "keyword" | "event" | "func" | "ident" | "var" | "op" | "punct" | "whitespace";
   value: string;
 };
 
-function tokenizeLine(line: string): Token[] {
+export function tokenizeLine(line: string): Token[] {
   const tokens: Token[] = [];
+  let lastNonWsType: Token["type"] | null = null;
+  let lastNonWsValue = "";
   let i = 0;
   const n = line.length;
+  const push = (tok: Token) => {
+    tokens.push(tok);
+    if (tok.type !== "whitespace") {
+      lastNonWsType = tok.type;
+      lastNonWsValue = tok.value;
+    }
+  };
 
   while (i < n) {
     const ch = line[i];
@@ -148,56 +137,58 @@ function tokenizeLine(line: string): Token[] {
           s += line[i];
           i++;
         }
-        tokens.push({ type: "var", value: s });
+        push({ type: "var", value: s });
         continue;
       }
-      // Builtin variables (delta, last_touch_x, etc.) — treat as var
-      if (["delta", "current_time", "current_time_ms", "current_time_sec",
-           "last_touch_x", "last_touch_y", "joystick_x", "joystick_y",
-           "touchdown_x", "touchdown_y", "touchdelta_x", "touchdelta_y",
-           "event_target_name", "event_target_id"].includes(s)) {
-        tokens.push({ type: "var", value: s });
+      // Event name right after `on` keyword (e.g. `on ui_change:`, `on tick:`)
+      if (lastNonWsType === "keyword" && lastNonWsValue === "on" && EVENT_NAMES.has(s)) {
+        push({ type: "event", value: s });
+        continue;
+      }
+      // Builtin variables (derived from SCRIPT_GLOBALS) — treat as var
+      if (BUILTIN_VARS.has(s)) {
+        push({ type: "var", value: s });
         continue;
       }
       if (KEYWORDS.has(s)) {
-        tokens.push({ type: "keyword", value: s });
+        push({ type: "keyword", value: s });
         continue;
       }
       // Check if it's a function call (followed by '(')
       let j = i;
       while (j < n && (line[j] === " " || line[j] === "\t")) j++;
       if (line[j] === "(" && BUILTIN_FUNCS.has(s)) {
-        tokens.push({ type: "func", value: s });
+        push({ type: "func", value: s });
         continue;
       }
-      tokens.push({ type: "ident", value: s });
+      push({ type: "ident", value: s });
       continue;
     }
 
     // Multi-char operators
     const two = line.substr(i, 2);
     if (["==", "!=", ">=", "<=", "&&", "||"].includes(two)) {
-      tokens.push({ type: "op", value: two });
+      push({ type: "op", value: two });
       i += 2;
       continue;
     }
 
     // Punctuation
     if ("()[]{},:".includes(ch)) {
-      tokens.push({ type: "punct", value: ch });
+      push({ type: "punct", value: ch });
       i++;
       continue;
     }
 
     // Operators
     if ("+-*/%<>=!".includes(ch)) {
-      tokens.push({ type: "op", value: ch });
+      push({ type: "op", value: ch });
       i++;
       continue;
     }
 
     // Unknown char
-    tokens.push({ type: "ident", value: ch });
+    push({ type: "ident", value: ch });
     i++;
   }
   return tokens;
@@ -208,6 +199,7 @@ const TOKEN_COLORS: Record<Token["type"], string> = {
   string: "#ce9178",
   number: "#b5cea8",
   keyword: "#c586c0",
+  event: "#c586c0",
   func: "#dcdcaa",
   ident: "#9cdcfe",
   var: "#4fc1ff",

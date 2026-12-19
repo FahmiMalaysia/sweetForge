@@ -1880,8 +1880,14 @@ export function useScriptRunner(deps: UseScriptRunnerDeps) {
         } else if (eventType === "event_collision_enter" || eventType === "event_collision_stay" || eventType === "event_collision_exit") {
           // Supports: on collision_enter("ground"):
           touchType = targetName;
-        } else if (eventType === "event_animation_finish") {
-          // Supports: on animation_finish("attack"):
+        } else if (
+          eventType === "event_animation_finish" ||
+          eventType === "event_ui_change" ||
+          eventType === "event_ui_submit" ||
+          eventType === "event_ui_focus" ||
+          eventType === "event_ui_blur"
+        ) {
+          // Supports: on animation_finish("attack"): and on ui_change("Username"):
           touchType = targetName;
         }
         // BYTECODE PATH — now uses the same dynamic object resolver as tree-walker.
@@ -2009,6 +2015,7 @@ export function useScriptRunner(deps: UseScriptRunnerDeps) {
   const clearCompileCache = () => {
     compileCacheRef.current.clear();
     scriptTasksRef.current = [];
+    streamAssetTasksRef.current.clear();
   };
 
   return { runNode, executeScripts, clearCompileCache, scriptTasksRef, processPendingScriptTasks, processStreamQueue };

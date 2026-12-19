@@ -1,3 +1,9 @@
+import {
+  getPublicObjectProperties,
+  getPublicPropertyGroups,
+  getPropertyGroup,
+} from "./propertySchemaRegistry";
+
 export type ApiArg = {
   name: string;
   type?: string;
@@ -7,7 +13,7 @@ export type ApiArg = {
 
 export type ApiFunction = {
   name: string;
-  category: "movement" | "object" | "animation" | "input" | "camera" | "display" | "text" | "audio" | "storage" | "debug" | "math" | "string" | "physics" | "dynamic";
+  category: "movement" | "object" | "animation" | "input" | "camera" | "display" | "text" | "audio" | "storage" | "debug" | "math" | "string" | "physics" | "dynamic" | "sprite" | "ui" | "component";
   detail: string;
   snippet?: string;
   args?: ApiArg[];
@@ -90,29 +96,92 @@ export const SCRIPT_EVENTS: ApiEvent[] = [
   { name: "collision_stay", insertText: 'collision_stay("ground"):', detail: "while colliding" },
   { name: "collision_exit", insertText: 'collision_exit("ground"):', detail: "collision ended" },
   { name: "animation_finish", insertText: 'animation_finish("clip"):', detail: "non-loop animation finished" },
+  { name: "ui_change", insertText: "ui_change:", detail: "this UI control value changed" },
+  { name: "ui_change", insertText: 'ui_change("control_name"):', detail: "named UI control value changed" },
+  { name: "ui_submit", insertText: "ui_submit:", detail: "this text input submitted (Enter)" },
+  { name: "ui_submit", insertText: 'ui_submit("input_name"):', detail: "named text input submitted (Enter)" },
+  { name: "ui_focus", insertText: "ui_focus:", detail: "this UI control received focus" },
+  { name: "ui_focus", insertText: 'ui_focus("input_name"):', detail: "named UI control received focus" },
+  { name: "ui_blur", insertText: "ui_blur:", detail: "this UI control lost focus" },
+  { name: "ui_blur", insertText: 'ui_blur("input_name"):', detail: "named UI control lost focus" },
 ];
 
+const UNIFIED_API_FAMILIES: Array<{
+  prefix: string;
+  groupId: string;
+  category: ApiFunction["category"];
+  selfSnippet: string;
+  objSnippet: string;
+  byIdSnippet: string;
+}> = [
+  { prefix: "object", groupId: "object", category: "object", selfSnippet: '(layer="solid")', objSnippet: '("player", layer="solid")', byIdSnippet: '("id", layer="solid")' },
+  { prefix: "transform", groupId: "transform", category: "movement", selfSnippet: "(x=0, y=0)", objSnippet: '("player", x=0, y=0)', byIdSnippet: '("id", x=0, y=0)' },
+  { prefix: "sprite", groupId: "sprite", category: "sprite", selfSnippet: '("hero.png")', objSnippet: '("player", "hero.png")', byIdSnippet: '("id", "hero.png")' },
+  { prefix: "rigidbody", groupId: "rigidbody", category: "physics", selfSnippet: "(mass=2, gravity=1)", objSnippet: '("player", mass=2)', byIdSnippet: '("id", mass=2)' },
+  { prefix: "collision", groupId: "collision", category: "physics", selfSnippet: '("box", width=50)', objSnippet: '("player", "box", width=50)', byIdSnippet: '("id", "box", width=50)' },
+  { prefix: "text", groupId: "text", category: "text", selfSnippet: '("Hello")', objSnippet: '("Score", "100", color="#ff0", fontSize=28)', byIdSnippet: '("id", "100")' },
+  { prefix: "animation", groupId: "animation", category: "animation", selfSnippet: '(clipId="walk", loop=True)', objSnippet: '("player", clipId="walk")', byIdSnippet: '("id", clipId="walk")' },
+  { prefix: "wheel", groupId: "wheel", category: "physics", selfSnippet: "(stiffness=6, damping=0.7)", objSnippet: '("tire_front", stiffness=6)', byIdSnippet: '("id", stiffness=6)' },
+  { prefix: "ui_control", groupId: "uiControl", category: "ui", selfSnippet: '(label="Play", opacity=1)', objSnippet: '("btn", label="Play")', byIdSnippet: '("id", label="Play")' },
+  { prefix: "clip", groupId: "clip", category: "object", selfSnippet: '(clipShape="rect")', objSnippet: '("mask", clipShape="rect")', byIdSnippet: '("id", clipShape="rect")' },
+  { prefix: "grid", groupId: "grid", category: "object", selfSnippet: "(columns=3, cellW=64)", objSnippet: '("inventory", columns=3)', byIdSnippet: '("id", columns=3)' },
+  { prefix: "tilemap", groupId: "tilemap", category: "object", selfSnippet: "(tileW=16, tileH=16)", objSnippet: '("map", tileW=16)', byIdSnippet: '("id", tileW=16)' },
+  { prefix: "parallax", groupId: "parallax", category: "camera", selfSnippet: "(factorX=0.5, factorY=0.5)", objSnippet: '("bg", factorX=0.5)', byIdSnippet: '("id", factorX=0.5)' },
+  { prefix: "scroll", groupId: "scroll", category: "ui", selfSnippet: "(x=0, y=100)", objSnippet: '("list", x=0, y=100)', byIdSnippet: '("id", x=0, y=100)' },
+];
+
+function generateUnifiedSchemaFunctions(): ApiFunction[] {
+  const out: ApiFunction[] = [];
+  for (const fam of UNIFIED_API_FAMILIES) {
+    const group = getPropertyGroup(fam.groupId);
+    const kwargs: ApiArg[] = (group?.fields || [])
+      .filter((f) => f.scriptVisible && !f.readOnly)
+      .map((f) => ({ name: f.key, type: f.type, optional: true, detail: f.detail }));
+    out.push(
+      {
+        name: fam.prefix,
+        category: fam.category,
+        detail: `get or set self ${fam.prefix} properties (no args = snapshot dict)`,
+        snippet: fam.selfSnippet,
+        kwargs,
+      },
+      {
+        name: `${fam.prefix}_obj`,
+        category: fam.category,
+        detail: `get or set target ${fam.prefix} properties by name/#tag/.layer/path`,
+        snippet: fam.objSnippet,
+        args: [{ name: "target", detail: 'name, "parent", "self", "#tag", ".layer", or list' }],
+        kwargs,
+      },
+      {
+        name: `${fam.prefix}_obj_by_id`,
+        category: fam.category,
+        detail: `get or set target ${fam.prefix} properties by exact id`,
+        snippet: fam.byIdSnippet,
+        args: [{ name: "id", detail: "exact object id" }],
+        kwargs,
+      },
+    );
+  }
+  return out;
+}
+
 export const SCRIPT_FUNCTIONS: ApiFunction[] = [
+  ...generateUnifiedSchemaFunctions(),
+  { name: "ui_value", category: "ui", detail: "read uiControl value on self or target object", snippet: '("input_name")', args: [{ name: "target", optional: true, detail: "object name (omit for self)" }] },
+  { name: "set_ui_value", category: "ui", detail: "set uiControl value on self or target object", snippet: '("input_name", "value")', args: [{ name: "targetOrValue", detail: "value for self, or target name" }, { name: "value", optional: true, detail: "new control value" }] },
   { name: "velocity", category: "movement", detail: "set self velocity", snippet: "(vx=0, vy=0)", kwargs: [{ name: "vx", detail: "velocity x" }, { name: "vy", detail: "velocity y" }, { name: "vrot", detail: "rotation velocity" }] },
   { name: "velocity_obj", category: "movement", detail: "set velocity by name/parent/#tag/layer", snippet: '("parent", vx=300)', args: [{ name: "target", detail: "name, \"parent\", \"self\", \"grandparent\", \"#tag\", \".layer\"" }], kwargs: [{ name: "vx" }, { name: "vy" }, { name: "vrot" }] },
   { name: "velocity_obj_by_id", category: "movement", detail: "set velocity by id", snippet: '("id", vx=300)', kwargs: [{ name: "vx" }, { name: "vy" }, { name: "vrot" }] },
   { name: "get_velocity", category: "movement", detail: "returns {vx, vy, vrot}", snippet: '("player")' },
-  { name: "transform", category: "movement", detail: "set self transform", snippet: "(x=0, y=0)", kwargs: [{ name: "x" }, { name: "y" }, { name: "sX" }, { name: "sY" }, { name: "rot" }, { name: "z" }, { name: "opacity" }] },
-  { name: "transform_obj", category: "movement", detail: "set other object transform", snippet: '("player", x=0, y=0)', kwargs: [{ name: "x" }, { name: "y" }, { name: "sX" }, { name: "sY" }, { name: "rot" }, { name: "z" }, { name: "opacity" }] },
-  { name: "transform_obj_by_id", category: "movement", detail: "set transform by id", snippet: '("id", x=0)' },
-  { name: "set_gravity", category: "physics", detail: "set rigidbody gravity scale", snippet: '("player", 1)' },
-  { name: "set_rigidbody", category: "physics", detail: "configure mass, freeze rotation, restitution", snippet: '("player", mass=2, freezeRotation=False, restitution=0.5)', kwargs: [{ name: "mass" }, { name: "freezeRotation" }, { name: "restitution" }] },
+  { name: "get_velocity_x", category: "movement", detail: "object vx", snippet: '("player")' },
+  { name: "get_velocity_y", category: "movement", detail: "object vy", snippet: '("player")' },
   { name: "apply_torque", category: "physics", detail: "apply rotational force (Δvrot = τ / inertia × dt)", snippet: '("player", 100)' },
   { name: "apply_force", category: "physics", detail: "apply linear force, off-center generates torque (τ = offset_x × F_y - offset_y × F_x)", snippet: '("player", fx=100, fy=0, offset_x=0, offset_y=0)', kwargs: [{ name: "fx" }, { name: "fy" }, { name: "offset_x" }, { name: "offset_y" }] },
   { name: "is_grounded", category: "physics", detail: "true when standing on solid contact", snippet: '("player")' },
   { name: "collide_with", category: "physics", detail: "simple overlap check", snippet: '("wall")' },
-  { name: "set_collision", category: "physics", detail: "add or modify collision", snippet: '("player", "box", width=50)', kwargs: [{ name: "width" }, { name: "height" }, { name: "offsetX" }, { name: "offsetY" }] },
   { name: "wheel_joint", category: "physics", detail: "sistem tayar kereta — sambung tayar ke badan dengan suspensi spring (macam WheelCollider enjin lain)", snippet: '("tire_front", "car", axis_y=1, stiffness=4, damping=0.6)', kwargs: [{ name: "axis_x", detail: "paksi suspensi x (default 0)" }, { name: "axis_y", detail: "paksi suspensi y, enjin y-ke-bawah (default 1)" }, { name: "stiffness", detail: "frekuensi spring Hz, 0 = keras (default 4)" }, { name: "damping", detail: "nisbah redaman 0–1 (default 0.6)" }, { name: "collide", detail: "tayar langgar badan sendiri (default False)" }, { name: "travel", detail: "had luncur simetri ±px (legacy)" }, { name: "travel_min", detail: "had luncur MIN px sepanjang paksi (default −travel)" }, { name: "travel_max", detail: "had luncur MAX px sepanjang paksi (default +travel)" }, { name: "move_y", detail: "benarkan tayar naik/turun (paksi Y badan kereta); False = kunci" }, { name: "move_x", detail: "benarkan tayar kiri/kanan (paksi X badan kereta); False = kunci" }, { name: "travel_min_x", detail: "had X MIN px, negatif = kiri (perlu move_x=True)" }, { name: "travel_max_x", detail: "had X MAX px, positif = kanan (perlu move_x=True)" }] },
-  { name: "set_wheel_limits", category: "physics", detail: "kawal RUNTIME had luncur suspensi min/max tayar (px sepanjang paksi) — perlu wheel_joint dahulu", snippet: '("tire_front", min=-4, max=12)', kwargs: [{ name: "min", detail: "had MIN px (arah sangkan paksi; default −travel)" }, { name: "max", detail: "had MAX px (arah paksi; default +travel)" }, { name: "min_x", detail: "had X MIN px, negatif = kiri (Move X)" }, { name: "max_x", detail: "had X MAX px, positif = kanan (Move X)" }] },
   { name: "set_wheel_motor", category: "physics", detail: "pacu tayar wheel_joint — speed px/s (POSITIF = ke kanan), ikut radius tayar sendiri; (0, 0) = bebas", snippet: "(speed=200, max_torque=40)", kwargs: [{ name: "speed", detail: "kelajuan tanah sasaran px/s; positif = kanan" }, { name: "max_torque", detail: "tork maksimum N·m (tipikal 20–80)" }] },
-  { name: "set_collision_layer", category: "physics", detail: "collision layer/mask runtime (pola Godot) — layer 1–32, mask bitmask; semua bentuk (box/circle/polygon)", snippet: '("player", layer=1, mask=3)', kwargs: [{ name: "layer", detail: "nombor lapisan 1–32 objek BERADA (default 1)" }, { name: "mask", detail: "bitmask lapisan yang DILANGGAR: 3 = layer 1+2, 65535 = semua (default 65535)" }] },
-  { name: "get_collision_layer", category: "physics", detail: "baca nombor collision layer objek (1–32)", snippet: '("player")' },
-  { name: "get_collision_mask", category: "physics", detail: "baca collision mask objek (bitmask 0–65535)", snippet: '("player")' },
   { name: "create", category: "object", detail: "clone template object", snippet: '("bullet", relative_to="player", forward=10)', kwargs: [{ name: "x" }, { name: "y" }, { name: "vx" }, { name: "vy" }, { name: "vrot" }, { name: "rot" }, { name: "sX" }, { name: "sY" }, { name: "name" }, { name: "tags" }, { name: "layer" }, { name: "props" }, { name: "relative_to" }, { name: "offset_x" }, { name: "offset_y" }, { name: "forward" }, { name: "side" }, { name: "inherit_rot" }, { name: "parent" }] },
   { name: "destroy", category: "object", detail: "destroy self", snippet: "()" },
   { name: "destroy_obj", category: "object", detail: "destroy by name/tag/layer", snippet: '("#enemy")' },
@@ -124,11 +193,16 @@ export const SCRIPT_FUNCTIONS: ApiFunction[] = [
   { name: "add_tag", category: "object", detail: "add tag", snippet: '("enemy", "enemy")' },
   { name: "remove_tag", category: "object", detail: "remove tag", snippet: '("enemy", "enemy")' },
   { name: "has_tag", category: "object", detail: "check tag", snippet: '("enemy", "enemy")' },
-  { name: "set_layer", category: "object", detail: "set layer", snippet: '("ground", "solid")' },
+  { name: "get_world_x", category: "object", detail: "computed world x", snippet: '("player")' },
+  { name: "get_world_y", category: "object", detail: "computed world y", snippet: '("player")' },
+  { name: "get_world_rotation", category: "object", detail: "computed world rotation", snippet: '("player")' },
+  { name: "world", category: "object", detail: "world transform {x, y, rot} of self or target (optional axis: wx/wy/wrot)", snippet: "()", args: [{ name: "targetOrAxis", optional: true, detail: "target object name or axis (wx/wy/wrot)" }, { name: "axis", optional: true, detail: "wx, wy, or wrot" }] },
+  { name: "world_obj", category: "object", detail: "world transform {x, y, rot} of named object (optional axis: wx/wy/wrot)", snippet: '("player")', args: [{ name: "target", detail: "target object name, path, or relative ref" }, { name: "axis", optional: true, detail: "wx, wy, or wrot" }] },
+  { name: "add_component", category: "component", detail: "attach a component (sprite, rigidbody, collision, text, animation, wheel) with optional schema-validated kwargs", snippet: '("player", "rigidbody", mass=2)', args: [{ name: "target", detail: "object name, id, path, or relative ref" }, { name: "component_type", detail: "sprite | rigidbody | collision | text | animation | wheel" }] },
+  { name: "remove_component", category: "component", detail: "remove a component from target and clean up physics/wheel joints", snippet: '("player", "wheel")', args: [{ name: "target", detail: "object name, id, path, or relative ref" }, { name: "component_type", detail: "sprite | rigidbody | collision | text | animation | wheel" }] },
+  { name: "has_component", category: "component", detail: "return true if target has the specified component type", snippet: '("player", "rigidbody")', args: [{ name: "target", detail: "object name, id, path, or relative ref" }, { name: "component_type", detail: "sprite | rigidbody | collision | text | animation | wheel | script" }] },
   { name: "play_anim", category: "animation", detail: "play clip — child script auto → parent", snippet: '("walk")', kwargs: [{ name: "loop" }, { name: "restart" }, { name: "speed" }] },
   { name: "play_anim_obj", category: "animation", detail: "play clip on object / parent / self", snippet: '("parent", "walk")', args: [{ name: "target", detail: "name, \"parent\", \"self\", \"grandparent\", \"#tag\"" }], kwargs: [{ name: "loop" }, { name: "restart" }, { name: "speed" }] },
-  { name: "set_sprite", category: "sprite", detail: "change this object's sprite image (from Resources), color, tint, stretch, or tile", snippet: '("hero_jump.png")', args: [{ name: "image", detail: "image asset name from Resources (or empty string to clear)" }], kwargs: [{ name: "image" }, { name: "color" }, { name: "tint" }, { name: "stretch" }, { name: "tile" }, { name: "tile_scale" }] },
-  { name: "set_sprite_obj", category: "sprite", detail: "change another object's sprite image (from Resources), color, tint, stretch, or tile", snippet: '("player", "hero_jump.png")', args: [{ name: "target", detail: "object name, \"parent\", \"self\", or \"#tag\"" }, { name: "image", detail: "image asset name from Resources" }], kwargs: [{ name: "image" }, { name: "color" }, { name: "tint" }, { name: "stretch" }, { name: "tile" }, { name: "tile_scale" }] },
   { name: "stop_anim", category: "animation", detail: "stop animation — child script auto → parent", snippet: "()" },
   { name: "stop_anim_obj", category: "animation", detail: "stop animation on object / parent", snippet: '("parent")' },
   { name: "is_anim_playing", category: "animation", detail: 'animation state ("self"/"parent"/name)', snippet: '("parent", "walk")' },
@@ -168,26 +242,13 @@ export const SCRIPT_FUNCTIONS: ApiFunction[] = [
   { name: "camera_move", category: "camera", detail: "move camera delta", snippet: '(dx=10, dy=0)', kwargs: [{ name: "dx" }, { name: "dy" }] },
   { name: "set_resolution_mode", category: "display", detail: "switch the logical canvas mode for this Run", snippet: '("portrait")', args: [{ name: "mode", type: "string", detail: "portrait or landscape" }] },
   { name: "get_resolution_mode", category: "display", detail: "read the current logical canvas mode", snippet: "()" },
-
   { name: "camera_get", category: "camera", detail: "returns camera object", snippet: "()" },
   { name: "camera_shake", category: "camera", detail: "screen shake", snippet: "(20, 0.3)" },
-  { name: "set_text", category: "text", detail: "set self text", snippet: '("Hello")' },
-  { name: "set_text_obj", category: "text", detail: "set object text", snippet: '("label", "Hello")' },
-  { name: "style_text", category: "text", detail: "style self text", snippet: '(color="#fff", size=24)', kwargs: [{ name: "color" }, { name: "size" }, { name: "align" }, { name: "font" }, { name: "shadow" }, { name: "outline" }, { name: "outline_color" }, { name: "opacity" }] },
-  { name: "style_text_obj", category: "text", detail: "style object text", snippet: '("label", color="#fff")' },
-  { name: "set_text_opacity", category: "text", detail: "set self text opacity (0..1)", snippet: '(0.5)' },
-  { name: "set_text_opacity_obj", category: "text", detail: "set object text opacity by name", snippet: '("label", 0.5)' },
   { name: "text_write", category: "text", detail: "Godot-style zero-jump typewriter with BBCode, cps, sound blip & 10 effects", snippet: '("Dialog", "Hello [wave]World[/wave]!", cps=35, effect="fade_char")', kwargs: [{ name: "cps", detail: "characters per second (default 35)" }, { name: "duration", detail: "total seconds (overrides cps)" }, { name: "effect", detail: "char | fade_char | pop | word | line | scramble | glitch | reverse | fade | erase" }, { name: "sound", detail: "audio asset name for typing blip" }, { name: "sound_every", detail: "play sound every N chars (default 1)" }, { name: "cursor" }, { name: "blink" }, { name: "pause_punct" }, { name: "loop" }, { name: "loop_delay" }, { name: "on_complete" }] },
-  { name: "set_text_visible", category: "text", detail: "set visible characters count or ratio (0..1) without shifting layout", snippet: '("Dialog", chars=10)', kwargs: [{ name: "chars", detail: "visible characters (-1 = all)" }, { name: "ratio", detail: "visible ratio 0.0..1.0" }] },
   { name: "text_skip", category: "text", detail: "finish active typewriter immediately", snippet: '("Dialog")' },
   { name: "text_pause", category: "text", detail: "pause active typewriter", snippet: '("Dialog")' },
   { name: "text_resume", category: "text", detail: "resume paused typewriter", snippet: '("Dialog")' },
   { name: "is_text_writing", category: "text", detail: "returns True if typewriter is still typing on self or target object", snippet: '("Dialog")' },
-  { name: "typewriter", category: "text", detail: "animate text reveal — type: char, fade_char, pop, word, line, scramble, glitch, reverse, fade, erase", snippet: '("Hello", 2.0, type="char")', kwargs: [{ name: "type", detail: "char | fade_char | pop | word | line | scramble | glitch | reverse | fade | erase" }, { name: "cps" }, { name: "sound" }, { name: "cursor" }, { name: "blink" }, { name: "start_delay" }, { name: "pause_punct" }, { name: "loop" }, { name: "loop_delay" }, { name: "on_complete" }] },
-  { name: "typewriter_obj", category: "text", detail: "animate text reveal on another object", snippet: '("dialog", "Hello", 2.0, type="char")', kwargs: [{ name: "type", detail: "char | fade_char | pop | word | line | scramble | glitch | reverse | fade | erase" }, { name: "cps" }, { name: "sound" }, { name: "cursor" }, { name: "blink" }, { name: "start_delay" }, { name: "pause_punct" }, { name: "loop" }, { name: "loop_delay" }, { name: "on_complete" }] },
-  { name: "pause_typewriter", category: "text", detail: "pause typewriter", snippet: "()" },
-  { name: "resume_typewriter", category: "text", detail: "resume typewriter", snippet: "()" },
-  { name: "stop_typewriter", category: "text", detail: "finish typewriter", snippet: "()" },
   { name: "play_sound", category: "audio", detail: "play sound asset", snippet: '("sound", 1.0)' },
   { name: "stop_sound", category: "audio", detail: "stop and rewind sound by id/name", snippet: '("sound")' },
   { name: "pause_sound", category: "audio", detail: "pause playing sound by id/name", snippet: '("sound")' },
@@ -216,21 +277,8 @@ export const SCRIPT_FUNCTIONS: ApiFunction[] = [
   { name: "print", category: "debug", detail: "normal console log", snippet: '("hello")' },
   { name: "print_debug", category: "debug", detail: "top debug watch/line", snippet: '("hp", g.hp)' },
   { name: "clear_debug", category: "debug", detail: "clear debug watch", snippet: "()" },
-  { name: "set", category: "dynamic", detail: "dynamic setter", snippet: '(target, width=50)' },
-  { name: "get", category: "dynamic", detail: "dynamic getter", snippet: '(target, "width")' },
   { name: "set_property", category: "dynamic", detail: "set by string path", snippet: '("player", "transform.x", 100)' },
   { name: "get_property", category: "dynamic", detail: "get by string path", snippet: '("player", "transform.x")' },
-  { name: "get_position_x", category: "object", detail: "object x", snippet: '("player")' },
-  { name: "get_position_y", category: "object", detail: "object y", snippet: '("player")' },
-  { name: "get_velocity_x", category: "movement", detail: "object vx", snippet: '("player")' },
-  { name: "get_velocity_y", category: "movement", detail: "object vy", snippet: '("player")' },
-  { name: "get_text", category: "text", detail: "object text", snippet: '("label")' },
-  { name: "get_sprite_url", category: "object", detail: "sprite URL", snippet: '("player")' },
-  { name: "get_color", category: "object", detail: "sprite color", snippet: '("player")' },
-  { name: "get_opacity", category: "object", detail: "opacity", snippet: '("player")' },
-  { name: "get_rotation", category: "object", detail: "rotation", snippet: '("player")' },
-  { name: "get_scale_x", category: "object", detail: "scale x / width", snippet: '("player")' },
-  { name: "get_scale_y", category: "object", detail: "scale y / height", snippet: '("player")' },
 ];
 
 export const SCRIPT_MATH_FUNCTIONS: ApiFunction[] = [
@@ -283,35 +331,73 @@ export const SCRIPT_ALL_FUNCTIONS: ApiFunction[] = [
   ...SCRIPT_STRING_FUNCTIONS.filter((fn) => !SCRIPT_FUNCTIONS.some((f) => f.name === fn.name)),
 ];
 
-export const OBJECT_PROPERTIES: ApiProperty[] = [
+const BASE_OBJECT_PROXY_PROPERTIES: ApiProperty[] = [
   { name: "x", detail: "position x" }, { name: "y", detail: "position y" },
   { name: "position", detail: "position proxy" }, { name: "pos", detail: "position proxy" },
   { name: "width", detail: "visual width / sX" }, { name: "height", detail: "visual height / sY" },
   { name: "scale", detail: "scale proxy" }, { name: "size", detail: "size proxy" },
   { name: "rotation", detail: "rotation degrees" }, { name: "rot", detail: "rotation degrees" }, { name: "angle", detail: "rotation degrees" },
   { name: "opacity", detail: "0..1 opacity" }, { name: "z", detail: "z order" }, { name: "ui", detail: "screen-space UI object" },
-  { name: "sprite", detail: "Sprite component" }, { name: "rigidbody", detail: "Rigidbody component" }, { name: "collision", detail: "Collision component" }, { name: "text", detail: "Text component" }, { name: "animation", detail: "Animation component" },
-  { name: "props", detail: "custom data dictionary" }, { name: "tags", detail: "tag list" }, { name: "tag", detail: "first tag" }, { name: "layer", detail: "layer name" }, { name: "groups", detail: "group list" },
-  { name: "parent", detail: "parent object" }, { name: "children", detail: "child objects" }, { name: "components", detail: "component array" },
+  { name: "tag", detail: "first tag" },
+  { name: "parent", detail: "parent object" },
   { name: "grounded", detail: "is grounded" }, { name: "ground_name", detail: "ground object name" }, { name: "velocity", detail: "velocity object" },
 ];
 
-export const PROPERTY_GROUPS: Record<string, ApiProperty[]> = {
-  transform: [
-    { name: "x", detail: "position x" }, { name: "y", detail: "position y" }, { name: "sX", detail: "width / scale x" }, { name: "sY", detail: "height / scale y" }, { name: "rot", detail: "rotation" }, { name: "opacity", detail: "0..1" }, { name: "z", detail: "z order" }, { name: "ui", detail: "screen-space" }, { name: "anchor", detail: "anchor preset" },
-  ],
-  position: [{ name: "x", detail: "position x" }, { name: "y", detail: "position y" }],
-  pos: [{ name: "x", detail: "position x" }, { name: "y", detail: "position y" }],
-  scale: [{ name: "x", detail: "width / sX" }, { name: "y", detail: "height / sY" }],
-  size: [{ name: "x", detail: "width / sX" }, { name: "y", detail: "height / sY" }],
-  velocity: [{ name: "vx", detail: "velocity x" }, { name: "vy", detail: "velocity y" }, { name: "vrot", detail: "angular velocity" }],
-  sprite: [{ name: "color", detail: "sprite color" }, { name: "assetUrl", detail: "image url" }, { name: "image", detail: "image alias" }, { name: "stretch", detail: "stretch image" }],
-  rigidbody: [{ name: "gravity", detail: "gravity scale" }, { name: "bodyType", detail: "dynamic/static" }, { name: "body_type", detail: "body type alias" }, { name: "sensorType", detail: "solid/sensor/none" }, { name: "sensor_type", detail: "sensor alias" }],
-  collision: [{ name: "collisionType", detail: "box/circle/polygon" }, { name: "shape", detail: "shape alias" }, { name: "width", detail: "collision width" }, { name: "height", detail: "collision height" }, { name: "offsetX", detail: "offset x" }, { name: "offsetY", detail: "offset y" }, { name: "points", detail: "polygon points" }],
-  text: [{ name: "text", detail: "text content" }, { name: "value", detail: "text alias" }, { name: "color", detail: "text color" }, { name: "fontSize", detail: "font size" }, { name: "size", detail: "font size alias" }, { name: "fontFamily", detail: "font" }, { name: "font", detail: "font alias" }, { name: "align", detail: "left/center/right" }, { name: "shadow", detail: "shadow" }, { name: "outlineWidth", detail: "outline width" }, { name: "outlineColor", detail: "outline color" }],
-  animation: [{ name: "clipId", detail: "animation clip id" }, { name: "autoplay", detail: "play on run" }, { name: "playing", detail: "runtime playing" }, { name: "loop", detail: "loop" }, { name: "speed", detail: "speed multiplier" }, { name: "fps", detail: "legacy fps" }],
-  props: [{ name: "hp", detail: "custom hp example" }, { name: "damage", detail: "custom damage example" }, { name: "item_id", detail: "custom item id example" }],
-};
+function mergeUniqueProps(...lists: ApiProperty[][]): ApiProperty[] {
+  const seen = new Set<string>();
+  const out: ApiProperty[] = [];
+  for (const list of lists) {
+    for (const item of list) {
+      if (seen.has(item.name)) continue;
+      seen.add(item.name);
+      out.push(item);
+    }
+  }
+  return out;
+}
+
+export const OBJECT_PROPERTIES: ApiProperty[] = mergeUniqueProps(
+  BASE_OBJECT_PROXY_PROPERTIES,
+  getPublicObjectProperties(),
+);
+
+// Dijana terus dari propertySchemaRegistry.ts (ditapis ketat oleh scriptVisible: true).
+// Proxy maya & alias sedia ada ditambah tanpa membenarkan medan dalaman bocor.
+function buildPropertyGroups(): Record<string, ApiProperty[]> {
+  const schemaGroups = getPublicPropertyGroups();
+  const out: Record<string, ApiProperty[]> = { ...schemaGroups };
+
+  // Tambah alias awam sedia ada yang masih dirujuk oleh autocomplete.
+  const extraAliases: Record<string, string[]> = {
+    sprite: ["image"],
+    rigidbody: ["body_type", "sensor_type"],
+    collision: ["shape"],
+    text: ["value", "size", "font"],
+  };
+  for (const [groupId, aliases] of Object.entries(extraAliases)) {
+    const groupDef = getPropertyGroup(groupId);
+    if (!groupDef || !groupDef.scriptVisible) continue;
+    const base = out[groupId] || [];
+    const additions: ApiProperty[] = [];
+    for (const alias of aliases) {
+      const field = groupDef.fields.find((f) => f.scriptVisible && f.aliases?.includes(alias));
+      if (!field) continue;
+      additions.push({ name: alias, detail: `${field.key} alias`, type: field.type });
+    }
+    out[groupId] = mergeUniqueProps(base, additions);
+  }
+
+  // Kumpulan proxy maya / kamus data kustom pengguna.
+  out.position = [{ name: "x", detail: "position x" }, { name: "y", detail: "position y" }];
+  out.pos = [{ name: "x", detail: "position x" }, { name: "y", detail: "position y" }];
+  out.scale = [{ name: "x", detail: "width / sX" }, { name: "y", detail: "height / sY" }];
+  out.size = [{ name: "x", detail: "width / sX" }, { name: "y", detail: "height / sY" }];
+  out.velocity = [{ name: "vx", detail: "velocity x" }, { name: "vy", detail: "velocity y" }, { name: "vrot", detail: "angular velocity" }];
+  out.props = [{ name: "hp", detail: "custom hp example" }, { name: "damage", detail: "custom damage example" }, { name: "item_id", detail: "custom item id example" }];
+  return out;
+}
+
+export const PROPERTY_GROUPS: Record<string, ApiProperty[]> = buildPropertyGroups();
 
 export const SCRIPT_KEYWORDS = ["if", "elif", "else", "for", "while", "in", "range", "break", "continue", "return", "def", "pass", "True", "False", "None", "and", "or", "not", "is", "lambda"];
 

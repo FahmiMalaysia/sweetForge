@@ -1271,6 +1271,20 @@ export function runBytecodeEvent(
     // animation_finish, the filter lives in `ev.touchType` and matches
     // EITHER the OTHER object's name OR the SCRIPT OWNER's name/path.
     // Use matchCollisionFilter (symmetric match) for these.
+    const isUIEvent =
+      eventName === "event_ui_change" ||
+      eventName === "event_ui_submit" ||
+      eventName === "event_ui_focus" ||
+      eventName === "event_ui_blur";
+    if (isUIEvent) {
+      if (targetName) {
+        if (!ev.touchType) return false;
+        if (!matchEventArg(ev.touchType, targetName, ctx)) return false;
+      } else {
+        if (ev.touchType) return false;
+      }
+      return true;
+    }
     const isBroadcastEventWithTouchTypeFilter =
       eventName === "event_collision_enter" ||
       eventName === "event_collision_stay" ||

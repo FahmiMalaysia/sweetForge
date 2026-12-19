@@ -320,7 +320,8 @@ export type EntityComponent =
   | SpriteComponent
   | AnimationComponent
   | ScriptComponent
-  | TextComponent;
+  | TextComponent
+  | WheelComponent;
 
 export type GlobalVariableType = "number" | "string" | "boolean";
 

@@ -114,10 +114,10 @@ describe("scroll Python API", () => {
     };
   }
 
-  it("scroll_to clamps to maxScroll and get_scroll_x/y read back", () => {
+  it("scroll_obj clamps to maxScroll and scroll_obj snapshot reads back", () => {
     const ctx = makeCtx();
     runEvent(
-      parseScript('on run:\n    scroll_obj("Scroll1", x=999, y=500)\n    g.sx = get_scroll_x("Scroll1")\n    g.sy = get_scroll_y("Scroll1")'),
+      parseScript('on run:\n    scroll_obj("Scroll1", x=999, y=500)\n    g.sc = scroll_obj("Scroll1")\n    g.sx = g.sc["x"]\n    g.sy = g.sc["y"]'),
       "event_run",
       ctx,
     );
@@ -179,7 +179,7 @@ describe("scroll content measure with grid inside (fix: scrollbar/max-limit)", (
       loadSceneTarget: null, streamSceneQueue: [], loadingProgress: {}, streamCompleted: [],
       waitUntil: 0, functions: {}, log: vi.fn(), playSound: vi.fn(),
     };
-    runEvent(parseScript('on run:\n    scroll_to(y=999)'), "event_run", ctx);
+    runEvent(parseScript('on run:\n    scroll(y=999)'), "event_run", ctx);
     // Content height = 4 rows: 4*64 + 3*8 = 280. maxScroll = 280 - 200 = 80.
     expect((scroll as any).scroll.y).toBe(80);
   });

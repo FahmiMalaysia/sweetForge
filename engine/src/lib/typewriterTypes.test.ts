@@ -59,7 +59,7 @@ describe("Godot-style Text & Typewriter system (v2.0.0)", () => {
 
   it("word & line modes step visibleChars cleanly by word / line without slicing text", () => {
     const { state, textComp } = makeTextState();
-    runEvent(parseScript('on run:\n    typewriter("Hello brave world", 0.3, type="word")'), "event_run", state);
+    runEvent(parseScript('on run:\n    text_write("Hello brave world", 0.3, type="word")'), "event_run", state);
     const t0 = state.typewriters.txt1.startedAt;
     processTypewritersInState(state, t0 + 110);
     expect(textComp.text).toBe("Hello brave world");
@@ -70,7 +70,7 @@ describe("Godot-style Text & Typewriter system (v2.0.0)", () => {
 
   it("scramble mode produces fixed-length glyphs while typing and clears override when done", () => {
     const { state, textComp } = makeTextState();
-    runEvent(parseScript('on run:\n    typewriter("ACCESS OK", 0.4, type="scramble")'), "event_run", state);
+    runEvent(parseScript('on run:\n    text_write("ACCESS OK", 0.4, type="scramble")'), "event_run", state);
     const t0 = state.typewriters.txt1.startedAt;
     processTypewritersInState(state, t0 + 100);
     expect(textComp._twDisplayOverride.length).toBe("ACCESS OK".length);
@@ -82,17 +82,17 @@ describe("Godot-style Text & Typewriter system (v2.0.0)", () => {
 
   it("reverse, erase & fade modes drive _twVisibleStart, visibleChars & opacity cleanly", () => {
     const a = makeTextState();
-    runEvent(parseScript('on run:\n    typewriter("ABCD", 0.4, type="reverse")'), "event_run", a.state);
+    runEvent(parseScript('on run:\n    text_write("ABCD", 0.4, type="reverse")'), "event_run", a.state);
     processTypewritersInState(a.state, a.state.typewriters.txt1.startedAt + 110);
     expect(a.textComp._twVisibleStart).toBe(3); // shows only "D" at its final right position
 
     const b = makeTextState();
-    runEvent(parseScript('on run:\n    typewriter("ABCD", 0.4, type="erase")'), "event_run", b.state);
+    runEvent(parseScript('on run:\n    text_write("ABCD", 0.4, type="erase")'), "event_run", b.state);
     processTypewritersInState(b.state, b.state.typewriters.txt1.startedAt + 110);
     expect(b.textComp.visibleChars).toBe(3); // "ABC"
 
     const c = makeTextState();
-    runEvent(parseScript('on run:\n    typewriter("Fade In", 0.4, type="fade")'), "event_run", c.state);
+    runEvent(parseScript('on run:\n    text_write("Fade In", 0.4, type="fade")'), "event_run", c.state);
     expect(c.textComp.opacity).toBe(0);
     processTypewritersInState(c.state, c.state.typewriters.txt1.startedAt + 200);
     expect(c.textComp.opacity).toBeCloseTo(0.5, 1);
@@ -100,7 +100,7 @@ describe("Godot-style Text & Typewriter system (v2.0.0)", () => {
     expect(c.textComp.opacity).toBe(1);
   });
 
-  it("set_text_visible, is_text_writing & text_skip work cleanly from script", () => {
+  it("text_obj(visibleChars=...), is_text_writing & text_skip work cleanly from script", () => {
     const { state, textComp } = makeTextState();
     runEvent(
       parseScript([
@@ -109,13 +109,13 @@ describe("Godot-style Text & Typewriter system (v2.0.0)", () => {
         '    g.was_writing = is_text_writing("Dialog")',
         '    text_skip("Dialog")',
         '    g.after_skip = is_text_writing("Dialog")',
-        '    set_text_visible("Dialog", ratio=0.5)',
+        '    text_obj("Dialog", visibleChars=6)',
       ].join("\n")),
       "event_run",
       state,
     );
     expect(state.globals.was_writing).toBe(true);
     expect(state.globals.after_skip).toBe(false);
-    expect(textComp.visibleChars).toBe(6); // Math.round(11 * 0.5)
+    expect(textComp.visibleChars).toBe(6);
   });
 });

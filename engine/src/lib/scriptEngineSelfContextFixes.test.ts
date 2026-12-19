@@ -108,100 +108,103 @@ describe("SELF-CONTEXT POSITIONAL-ARG API FIXES", () => {
     expect(result).toEqual({ vx: 10, vy: 20, vrot: 30 });
   });
 
-  it("position(100, 200) sets self x=100, y=200 (positional shorthand)", () => {
+  it("transform(100, 200) sets self x=100, y=200 (positional shorthand)", () => {
     const ctx = makeContext();
-    execBuiltinCall("position", [100, 200], {}, ctx);
+    execBuiltinCall("transform", [100, 200], {}, ctx);
     const self = ctx.objects.find((o: any) => o.id === "self") as any;
     expect(self.transform.x).toBe(100);
     expect(self.transform.y).toBe(200);
   });
 
-  it("position(100) sets only self x=100 (y unchanged)", () => {
+  it("transform(100) sets only self x=100 (y unchanged)", () => {
     const ctx = makeContext();
-    execBuiltinCall("position", [100], {}, ctx);
+    execBuiltinCall("transform", [100], {}, ctx);
     const self = ctx.objects.find((o: any) => o.id === "self") as any;
     expect(self.transform.x).toBe(100);
     expect(self.transform.y).toBe(0); // unchanged
   });
 
-  it("position() no-arg returns self {x, y}", () => {
+  it("transform() no-arg returns self snapshot", () => {
     const ctx = makeContext();
     const self = ctx.objects.find((o: any) => o.id === "self") as any;
     self.transform.x = 42;
     self.transform.y = 99;
-    const result = execBuiltinCall("position", [], {}, ctx);
-    expect(result).toEqual({ x: 42, y: 99 });
+    const result = execBuiltinCall("transform", [], {}, ctx);
+    expect(result.x).toBe(42);
+    expect(result.y).toBe(99);
   });
 
-  it("position('Player') getter still works (backward compat)", () => {
+  it("transform_obj('Player') getter returns snapshot", () => {
     const ctx = makeContext();
-    const result = execBuiltinCall("position", ["Player"], {}, ctx);
-    expect(result).toEqual({ x: 100, y: 200 });
+    const result = execBuiltinCall("transform_obj", ["Player"], {}, ctx);
+    expect(result.x).toBe(100);
+    expect(result.y).toBe(200);
   });
 
-  it("position_obj('Player', 50, 60) sets Player x=50, y=60 (positional shorthand)", () => {
+  it("transform_obj('Player', 50, 60) sets Player x=50, y=60 (positional shorthand)", () => {
     const ctx = makeContext();
-    execBuiltinCall("position_obj", ["Player", 50, 60], {}, ctx);
+    execBuiltinCall("transform_obj", ["Player", 50, 60], {}, ctx);
     const player = ctx.objects.find((o: any) => o.id === "player") as any;
     expect(player.transform.x).toBe(50);
     expect(player.transform.y).toBe(60);
   });
 
-  it("scale(2) sets self sX=sY=2 (uniform positional)", () => {
+  it("transform(scale=2) sets self sX=sY=2 (uniform)", () => {
     const ctx = makeContext();
-    execBuiltinCall("scale", [2], {}, ctx);
+    execBuiltinCall("transform", [], { scale: 2 }, ctx);
     const self = ctx.objects.find((o: any) => o.id === "self") as any;
     expect(self.transform.sX).toBe(2);
     expect(self.transform.sY).toBe(2);
   });
 
-  it("scale(2, 3) sets self sX=2, sY=3 (per-axis positional)", () => {
+  it("transform(sX=2, sY=3) sets self sX=2, sY=3", () => {
     const ctx = makeContext();
-    execBuiltinCall("scale", [2, 3], {}, ctx);
+    execBuiltinCall("transform", [], { sX: 2, sY: 3 }, ctx);
     const self = ctx.objects.find((o: any) => o.id === "self") as any;
     expect(self.transform.sX).toBe(2);
     expect(self.transform.sY).toBe(3);
   });
 
-  it("rotation(45) sets self rot=45 (positional shorthand)", () => {
+  it("transform(rot=45) sets self rot=45", () => {
     const ctx = makeContext();
-    execBuiltinCall("rotation", [45], {}, ctx);
+    execBuiltinCall("transform", [], { rot: 45 }, ctx);
     const self = ctx.objects.find((o: any) => o.id === "self") as any;
     expect(self.transform.rot).toBe(45);
   });
 
-  it("opacity(0.5) sets self opacity=0.5 (positional shorthand)", () => {
+  it("transform(opacity=0.5) sets self opacity=0.5", () => {
     const ctx = makeContext();
-    execBuiltinCall("opacity", [0.5], {}, ctx);
+    execBuiltinCall("transform", [], { opacity: 0.5 }, ctx);
     const self = ctx.objects.find((o: any) => o.id === "self") as any;
     expect(self.transform.opacity).toBe(0.5);
   });
 
-  it("opacity(1.5) clamps to 1 (positional shorthand with clamp)", () => {
+  it("transform(opacity=1.5) clamps to 1", () => {
     const ctx = makeContext();
-    execBuiltinCall("opacity", [1.5], {}, ctx);
+    execBuiltinCall("transform", [], { opacity: 1.5 }, ctx);
     const self = ctx.objects.find((o: any) => o.id === "self") as any;
     expect(self.transform.opacity).toBe(1);
   });
 
-  it("color('red') sets self color (when no obj named 'red' exists)", () => {
+  it("sprite(color='red') sets self sprite color", () => {
     const ctx = makeContext();
-    execBuiltinCall("color", ["red"], {}, ctx);
+    (ctx.objects[0] as any).components = [{ type: "sprite", color: "#fff" }];
+    execBuiltinCall("sprite", [], { color: "red" }, ctx);
     const self = ctx.objects.find((o: any) => o.id === "self") as any;
-    expect(self.color).toBe("red");
+    expect(self.components[0].color).toBe("red");
   });
 
-  it("color('#ff0000') sets self color (hex)", () => {
+  it("object(color='#ff0000') sets self color (hex)", () => {
     const ctx = makeContext();
-    execBuiltinCall("color", ["#ff0000"], {}, ctx);
+    execBuiltinCall("object", [], { color: "#ff0000" }, ctx);
     const self = ctx.objects.find((o: any) => o.id === "self") as any;
     expect(self.color).toBe("#ff0000");
   });
 
-  it("color('Player') still gets Player's color (backward compat)", () => {
+  it("sprite_obj('Player') gets Player's color snapshot", () => {
     const ctx = makeContext();
-    const result = execBuiltinCall("color", ["Player"], {}, ctx);
-    expect(result).toBe("#00ff00");
+    const result = execBuiltinCall("sprite_obj", ["Player"], {}, ctx);
+    expect(result.color).toBe("#00ff00");
   });
 
   it("text('Hello') sets self text (creates text component if missing)", () => {
@@ -213,7 +216,7 @@ describe("SELF-CONTEXT POSITIONAL-ARG API FIXES", () => {
     expect(textComp.text).toBe("Hello");
   });
 
-  it("transform(100, 200) sets self x=100, y=200 (positional shorthand)", () => {
+  it("transform(100, 200) sets self x=100, y=200 (positional shorthand 2)", () => {
     const ctx = makeContext();
     execBuiltinCall("transform", [100, 200], {}, ctx);
     const self = ctx.objects.find((o: any) => o.id === "self") as any;
@@ -230,7 +233,7 @@ describe("SELF-CONTEXT POSITIONAL-ARG API FIXES", () => {
     expect(self.transform.rot).toBe(45);
   });
 
-  it("transform(scale=2) kwarg form still works (backward compat)", () => {
+  it("transform(scale=2) kwarg form sets sX=sY=2", () => {
     const ctx = makeContext();
     execBuiltinCall("transform", [], { scale: 2 }, ctx);
     const self = ctx.objects.find((o: any) => o.id === "self") as any;
@@ -239,19 +242,19 @@ describe("SELF-CONTEXT POSITIONAL-ARG API FIXES", () => {
   });
 });
 
-describe("GETTER APIs DEFAULT TO SELF", () => {
-  it("get_position_x() returns self.transform.x (no arg)", () => {
+describe("SNAPSHOT GETTERS DEFAULT TO SELF", () => {
+  it("transform() returns self.transform.x (no arg)", () => {
     const ctx = makeContext();
     const self = ctx.objects.find((o: any) => o.id === "self") as any;
     self.transform.x = 42;
-    const result = execBuiltinCall("get_position_x", [], {}, ctx);
-    expect(result).toBe(42);
+    const result = execBuiltinCall("transform", [], {}, ctx);
+    expect(result.x).toBe(42);
   });
 
-  it("get_position_x('Player') still returns Player's x (backward compat)", () => {
+  it("transform_obj('Player') returns Player's x", () => {
     const ctx = makeContext();
-    const result = execBuiltinCall("get_position_x", ["Player"], {}, ctx);
-    expect(result).toBe(100);
+    const result = execBuiltinCall("transform_obj", ["Player"], {}, ctx);
+    expect(result.x).toBe(100);
   });
 
   it("get_velocity_x() returns self's vx (no arg)", () => {
@@ -261,48 +264,49 @@ describe("GETTER APIs DEFAULT TO SELF", () => {
     expect(result).toBe(77);
   });
 
-  it("get_color() returns self's color (no arg)", () => {
+  it("object() returns self's color (no arg)", () => {
     const ctx = makeContext();
     const self = ctx.objects.find((o: any) => o.id === "self") as any;
     self.color = "#abcdef";
-    const result = execBuiltinCall("get_color", [], {}, ctx);
-    expect(result).toBe("#abcdef");
+    const result = execBuiltinCall("object", [], {}, ctx);
+    expect(result.color).toBe("#abcdef");
   });
 
-  it("get_opacity() returns self's opacity (no arg)", () => {
+  it("transform() returns self's opacity (no arg)", () => {
     const ctx = makeContext();
     const self = ctx.objects.find((o: any) => o.id === "self") as any;
     self.transform.opacity = 0.7;
-    const result = execBuiltinCall("get_opacity", [], {}, ctx);
-    expect(result).toBe(0.7);
+    const result = execBuiltinCall("transform", [], {}, ctx);
+    expect(result.opacity).toBe(0.7);
   });
 
-  it("get_rotation() returns self's rot (no arg)", () => {
+  it("transform() returns self's rot (no arg)", () => {
     const ctx = makeContext();
     const self = ctx.objects.find((o: any) => o.id === "self") as any;
     self.transform.rot = 33;
-    const result = execBuiltinCall("get_rotation", [], {}, ctx);
-    expect(result).toBe(33);
+    const result = execBuiltinCall("transform", [], {}, ctx);
+    expect(result.rot).toBe(33);
   });
 
-  it("get_name() returns self's name (no arg)", () => {
+  it("object() returns self's name (no arg)", () => {
     const ctx = makeContext();
-    const result = execBuiltinCall("get_name", [], {}, ctx);
-    expect(result).toBe("Self");
+    const result = execBuiltinCall("object", [], {}, ctx);
+    expect(result.name).toBe("Self");
   });
 
-  it("get_id() returns self's id (no arg)", () => {
+  it("object() returns self's id (no arg)", () => {
     const ctx = makeContext();
-    const result = execBuiltinCall("get_id", [], {}, ctx);
-    expect(result).toBe("self");
+    const result = execBuiltinCall("object", [], {}, ctx);
+    expect(result.id).toBe("self");
   });
 
-  it("has_component('rigidbody') checks self (single arg)", () => {
+  it("has_component('Self', 'rigidbody') checks target with 2-arg signature", () => {
     const ctx = makeContext();
     const self = ctx.objects.find((o: any) => o.id === "self") as any;
     self.components = [{ type: "rigidbody" }];
-    const result = execBuiltinCall("has_component", ["rigidbody"], {}, ctx);
+    const result = execBuiltinCall("has_component", ["Self", "rigidbody"], {}, ctx);
     expect(result).toBe(true);
+    expect(execBuiltinCall("has_component", ["rigidbody"], {}, ctx)).toBe(false);
   });
 
   it("has_component('Player', 'sprite') still works (two args)", () => {
@@ -350,11 +354,10 @@ describe("PYTHON ==/!= SEMANTICS (boolean vs number)", () => {
   });
 });
 
-describe("SELF-CONTEXT APPLY_FORCE / APPLY_TORQUE / SET_RIGIDBODY / SET_COLLISION", () => {
-  it("set_collision('box', width=50, height=50) sets self (NEW self-context)", () => {
+describe("SELF-CONTEXT APPLY_FORCE / APPLY_TORQUE / RIGIDBODY / COLLISION", () => {
+  it("collision('box', width=50, height=50) sets self", () => {
     const ctx = makeContext();
-    // No object named "box" exists, so first arg is treated as collType.
-    execBuiltinCall("set_collision", ["box"], { width: 50, height: 50 }, ctx);
+    execBuiltinCall("collision", ["box"], { width: 50, height: 50 }, ctx);
     const self = ctx.objects.find((o: any) => o.id === "self") as any;
     const coll = self.components.find((c: any) => c.type === "collision");
     expect(coll).toBeDefined();
@@ -363,9 +366,9 @@ describe("SELF-CONTEXT APPLY_FORCE / APPLY_TORQUE / SET_RIGIDBODY / SET_COLLISIO
     expect(coll.height).toBe(50);
   });
 
-  it("set_collision('Player', 'circle', width=50) still works (backward compat)", () => {
+  it("collision_obj('Player', 'circle', width=50) sets Player", () => {
     const ctx = makeContext();
-    execBuiltinCall("set_collision", ["Player", "circle"], { width: 50 }, ctx);
+    execBuiltinCall("collision_obj", ["Player", "circle"], { width: 50 }, ctx);
     const player = ctx.objects.find((o: any) => o.id === "player") as any;
     const coll = player.components.find((c: any) => c.type === "collision");
     expect(coll).toBeDefined();
@@ -373,18 +376,18 @@ describe("SELF-CONTEXT APPLY_FORCE / APPLY_TORQUE / SET_RIGIDBODY / SET_COLLISIO
     expect(coll.width).toBe(50);
   });
 
-  it("set_rigidbody(mass=2) sets self (NEW self-context)", () => {
+  it("rigidbody(mass=2) sets self", () => {
     const ctx = makeContext();
-    execBuiltinCall("set_rigidbody", [], { mass: 2 }, ctx);
+    execBuiltinCall("rigidbody", [], { mass: 2 }, ctx);
     const self = ctx.objects.find((o: any) => o.id === "self") as any;
     const rb = self.components.find((c: any) => c.type === "rigidbody");
     expect(rb).toBeDefined();
     expect(rb.mass).toBe(2);
   });
 
-  it("set_rigidbody('Player', mass=3) still works (backward compat)", () => {
+  it("rigidbody_obj('Player', mass=3) sets Player", () => {
     const ctx = makeContext();
-    execBuiltinCall("set_rigidbody", ["Player"], { mass: 3 }, ctx);
+    execBuiltinCall("rigidbody_obj", ["Player"], { mass: 3 }, ctx);
     const player = ctx.objects.find((o: any) => o.id === "player") as any;
     const rb = player.components.find((c: any) => c.type === "rigidbody");
     expect(rb).toBeDefined();

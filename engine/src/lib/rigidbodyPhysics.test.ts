@@ -35,7 +35,7 @@ function makeMockCtx(objects: any[], velocities: any[]) {
   };
 }
 
-describe("RIGIDBODY — set_rigidbody API", () => {
+describe("RIGIDBODY — rigidbody_obj API", () => {
   it("set mass + freezeRotation + restitution fields", () => {
     const obj = {
       id: "p1", name: "player",
@@ -45,7 +45,7 @@ describe("RIGIDBODY — set_rigidbody API", () => {
     };
     const ctx = makeMockCtx([obj], []);
 
-    execBuiltinCall("set_rigidbody", ["player"], {
+    execBuiltinCall("rigidbody_obj", ["player"], {
       mass: 2.5,
       freezeRotation: true,
       restitution: 0.5,
@@ -66,7 +66,7 @@ describe("RIGIDBODY — set_rigidbody API", () => {
     };
     const ctx = makeMockCtx([obj], []);
 
-    execBuiltinCall("set_rigidbody", ["enemy"], { mass: 3 }, ctx);
+    execBuiltinCall("rigidbody_obj", ["enemy"], { mass: 3 }, ctx);
 
     const rb = obj.components.find((c: any) => c.type === "rigidbody");
     expect(rb).toBeDefined();

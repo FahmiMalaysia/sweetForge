@@ -377,6 +377,13 @@ function ensureWorld(worldGravity: number) {
  * worlds cannot be cheaply re-created and JS wrappers stay valid). */
 export function resetPhysicsWorld() {
   if (world && box2d) {
+    for (const [, rec] of wheelJoints) {
+      if (rec?.joint) {
+        try { world.DestroyJoint(rec.joint); } catch { /* already gone */ }
+        rec.joint = null;
+        rec.jointKind = null;
+      }
+    }
     for (const [, entry] of registry) {
       try {
         if (entry.obj) { delete entry.obj._prevT; delete entry.obj._renderT; }
@@ -747,6 +754,32 @@ export function setWheelJointLimits(wheelId: string, min?: number, max?: number,
 
 export function hasWheelJoint(wheelId: string): boolean {
   return wheelJoints.has(wheelId);
+}
+
+/** Return true if Box2D currently holds a live body for the given object ID. */
+export function hasPhysicsBody(objId: string): boolean {
+  return registry.has(objId);
+}
+
+/** Flatten object tree (stamping parent refs) and invoke syncBodies if Box2D world is ready. */
+export function syncPhysicsBodies(objects: any[], velocities: Velocity[] = [], worldGravity = 1500): boolean {
+  if (!world) return false;
+  const flat: any[] = [];
+  const visit = (list: any[], parent: any | null) => {
+    for (const o of list || []) {
+      if (!o || !o.id) continue;
+      if (parent) stampParentRef(o, parent);
+      flat.push(o);
+      if (Array.isArray(o.children) && o.children.length > 0) {
+        visit(o.children, o);
+      }
+    }
+  };
+  visit(objects || [], null);
+  const velMap = new Map<string, Velocity>();
+  for (let i = 0; i < velocities.length; i++) velMap.set(velocities[i].id, velocities[i]);
+  syncBodies(flat, velMap, worldGravity);
+  return true;
 }
 
 /** Buang permintaan sambungan tayar (destroy_obj memanggil ini supaya

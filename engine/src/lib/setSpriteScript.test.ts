@@ -43,7 +43,7 @@ function makeCtx(objects: any[], assets: any[]) {
   } as any;
 }
 
-describe("set_sprite & set_sprite_obj API", () => {
+describe("sprite & sprite_obj API", () => {
   const assets = [
     { id: "a1", name: "hero_jump.png", url: "data:image/png;base64,JUMP" },
     { id: "a2", name: "door_open.png", url: "data:image/png;base64,DOOR" },
@@ -56,7 +56,7 @@ describe("set_sprite & set_sprite_obj API", () => {
       transform: { x: 0, y: 0, sX: 50, sY: 50, rot: 0 }, children: [],
     };
     const ctx = makeCtx([hero], assets);
-    runEvent(parseScript('on run:\n    set_sprite("hero_jump", color="#ff0000", tint=True, stretch=True)'), "event_run", ctx);
+    runEvent(parseScript('on run:\n    sprite("hero_jump", color="#ff0000", tint=True, stretch=True)'), "event_run", ctx);
     const sp = hero.components[0] as any;
     expect(sp.assetUrl).toBe("data:image/png;base64,JUMP");
     expect(sp.frameRect).toBeNull();
@@ -66,11 +66,11 @@ describe("set_sprite & set_sprite_obj API", () => {
     expect(ctx.runtimeErrors).toHaveLength(0);
   });
 
-  it("switches another object's sprite via set_sprite_obj and reports English warning for missing asset", () => {
+  it("switches another object's sprite via sprite_obj and reports English warning for missing asset", () => {
     const hero = { id: "hero", name: "hero", components: [{ type: "sprite", id: "s1", color: "#fff" }], transform: { x: 0, y: 0, sX: 50, sY: 50, rot: 0 }, children: [] };
     const door = { id: "door", name: "Door", components: [{ type: "sprite", id: "s2", color: "#888" }], transform: { x: 0, y: 0, sX: 50, sY: 50, rot: 0 }, children: [] };
     const ctx = makeCtx([hero, door], assets);
-    runEvent(parseScript('on run:\n    set_sprite_obj("Door", "door_open.png")\n    set_sprite("missing_pic.png")'), "event_run", ctx);
+    runEvent(parseScript('on run:\n    sprite_obj("Door", "door_open.png")\n    sprite("missing_pic.png")'), "event_run", ctx);
     expect((door.components[0] as any).assetUrl).toBe("data:image/png;base64,DOOR");
     expect(ctx.runtimeErrors.some((e: any) => e.msg.includes('image asset "missing_pic.png" not found in Resources'))).toBe(true);
   });

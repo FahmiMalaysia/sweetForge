@@ -345,7 +345,7 @@ describe("Move X / Move Y", () => {
     expect(info[0].t1).toBeGreaterThan(8 - HARD_TOL);
   });
 
-  it("skrip: wheel_joint(move_x=…, travel_min_x=…) + set_wheel_limits(min_x=, max_x=)", () => {
+  it("skrip: wheel_joint(move_x=…, travel_min_x=…) + wheel_obj(travel_min_x=, travel_max_x=)", () => {
     resetPhysicsWorld();
     const car = boxObj("car", 400, 100, 80, 24, { static: true, name: "car" });
     const w = boxObj("tire", 400, 140, 12, 12, { mass: 0.5, circle: true, name: "tire" });
@@ -359,7 +359,7 @@ describe("Move X / Move Y", () => {
       stopSound: () => {}, pauseSound: () => {}, resumeSound: () => {}, setVolume: () => {}, loopSound: () => {},
       _allObjectNames: [], _allSoundNames: [], cameraShake: { intensity: 0, until: 0 }, objId: "car",
     };
-    runEvent(parseScript('on run:\n    wheel_joint("tire", "car", stiffness=0, move_x=True, move_y=False, travel_min_x=-3, travel_max_x=3)\n    set_wheel_limits("tire", min_x=-2, max_x=14)'), "event_run", ctx);
+    runEvent(parseScript('on run:\n    wheel_joint("tire", "car", stiffness=0, move_x=True, move_y=False, travel_min_x=-3, travel_max_x=3)\n    wheel_obj("tire", travel_min_x=-2, travel_max_x=14)'), "event_run", ctx);
     expect(ctx.runtimeErrors.filter((e: any) => e.type === "error").length).toBe(0);
     const velocities: Velocity[] = collectIds(objects).map((id) => ({ id, vx: 0, vy: 0, vrot: 0 }));
     for (let i = 0; i < 90; i++) {

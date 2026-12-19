@@ -37,7 +37,7 @@ describe("scriptBlocks — Scratch-style palette", () => {
       palette.find((entry) => entry.code.startsWith(prefix) && !entry.code.startsWith(`${prefix}_`));
     expect(find("velocity")?.category).toBe("motion");
     expect(find("play_sound")?.category).toBe("sound");
-    expect(find("set_text")?.category).toBe("looks");
+    expect(find("text")?.category).toBe("looks");
     expect(find("key_down")?.category).toBe("sensing");
     expect(find("load_scene")?.category).toBe("control");
     expect(find("save_storage")?.category).toBe("variables");

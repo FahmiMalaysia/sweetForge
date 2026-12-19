@@ -406,6 +406,27 @@ export function RunPreview({
     });
   };
 
+  const fireUIEvent = (
+    eventType: "event_ui_change" | "event_ui_submit" | "event_ui_focus" | "event_ui_blur",
+    controlObj: any,
+    value?: string | boolean,
+  ) => {
+    const runState: any = (runStateRef as any).current;
+    if (runState?.globals) {
+      runState.globals._eventTargetName = controlObj.name;
+      runState.globals._eventTargetId = controlObj.id;
+      runState.globals.event_target_name = controlObj.name;
+      runState.globals.event_target_id = controlObj.id;
+      runState.globals.ui_event_value = value ?? controlObj.uiControl?.value ?? null;
+    }
+    try {
+      // Pass 1: unnamed handlers (`on ui_change:`) on the control itself (and its script-only children)
+      executeScripts(eventType, controlObj.id);
+      // Pass 2: named handlers (`on ui_change("control_name"):`) anywhere in the scene
+      executeScripts(eventType, undefined, undefined, controlObj.name);
+    } catch {}
+  };
+
   const pointerToWorld = (e: ReactPointerEvent) => {
     const rect = runCanvasRef.current?.getBoundingClientRect();
     if (!rect || rect.width === 0 || rect.height === 0) return { x: 0, y: 0 };
@@ -1009,7 +1030,21 @@ export function RunPreview({
                 {(obj as any).type === "tilemap" && previewMode === "debugrun" && showCollisionOverlay && (
                   <TilemapCollisionOutline data={(obj as any).tilemap} />
                 )}
-                {uiControl && <UIControlView config={uiControl} onChange={(value) => { uiControl.value = value; }} />}
+                {uiControl && (
+                  <UIControlView
+                    config={uiControl}
+                    onChange={(value) => {
+                      uiControl.value = value;
+                      fireUIEvent("event_ui_change", obj, value);
+                    }}
+                    onSubmit={(value) => {
+                      uiControl.value = value;
+                      fireUIEvent("event_ui_submit", obj, value);
+                    }}
+                    onFocus={() => fireUIEvent("event_ui_focus", obj, uiControl.value)}
+                    onBlur={() => fireUIEvent("event_ui_blur", obj, uiControl.value)}
+                  />
+                )}
                 {spriteComp && spriteComp.assetUrl && (
                   spriteComp.tile ? (
                     <TiledSprite
@@ -1261,7 +1296,21 @@ export function RunPreview({
                   {(child as any).type === "tilemap" && previewMode === "debugrun" && showCollisionOverlay && (
                     <TilemapCollisionOutline data={(child as any).tilemap} />
                   )}
-                  {childUIControl && <UIControlView config={childUIControl} onChange={(value) => { childUIControl.value = value; }} />}
+                  {childUIControl && (
+                    <UIControlView
+                      config={childUIControl}
+                      onChange={(value) => {
+                        childUIControl.value = value;
+                        fireUIEvent("event_ui_change", child, value);
+                      }}
+                      onSubmit={(value) => {
+                        childUIControl.value = value;
+                        fireUIEvent("event_ui_submit", child, value);
+                      }}
+                      onFocus={() => fireUIEvent("event_ui_focus", child, childUIControl.value)}
+                      onBlur={() => fireUIEvent("event_ui_blur", child, childUIControl.value)}
+                    />
+                  )}
                   {childSprite && childSprite.assetUrl ? (
                     childSprite.tile ? (
                       <TiledSprite

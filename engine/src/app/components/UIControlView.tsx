@@ -13,10 +13,16 @@ function num(raw: unknown, fallback: number): number {
 export function UIControlView({
   config,
   onChange,
+  onSubmit,
+  onFocus,
+  onBlur,
   interactive = true,
 }: {
   config: UIControlConfig;
   onChange?: (value: string | boolean) => void;
+  onSubmit?: (value: string) => void;
+  onFocus?: () => void;
+  onBlur?: () => void;
   interactive?: boolean;
 }) {
   const [hovered, setHovered] = useState(false);
@@ -98,6 +104,8 @@ export function UIControlView({
           aria-checked={checked}
           disabled={!interactive || !!config.disabled}
           onClick={() => change(!checked)}
+          onFocus={() => interactive && onFocus?.()}
+          onBlur={() => interactive && onBlur?.()}
           style={{
             boxSizing: "border-box",
             display: "flex",
@@ -139,6 +147,13 @@ export function UIControlView({
           value={String(displayedValue ?? "")}
           placeholder={config.placeholder}
           onChange={(e) => change(e.target.value)}
+          onKeyDown={(e) => {
+            if (e.key === "Enter") {
+              onSubmit?.(e.currentTarget.value);
+            }
+          }}
+          onFocus={() => interactive && onFocus?.()}
+          onBlur={() => interactive && onBlur?.()}
           className="ui-control-input"
           style={{ ...inputStyle, "--ui-placeholder-color": config.placeholderColor || config.textColor } as CSSProperties}
         />
@@ -157,6 +172,8 @@ export function UIControlView({
               aria-haspopup="listbox"
               aria-expanded={open}
               disabled={!interactive || !!config.disabled}
+              onFocus={() => interactive && onFocus?.()}
+              onBlur={() => interactive && onBlur?.()}
               style={{
                 ...childStyle,
                 width: "100%",
@@ -246,6 +263,8 @@ export function UIControlView({
               aria-selected={active}
               disabled={!interactive || !!config.disabled}
               onClick={() => change(option.value)}
+              onFocus={() => interactive && onFocus?.()}
+              onBlur={() => interactive && onBlur?.()}
               style={{
                 ...childStyle,
                 flex: 1,

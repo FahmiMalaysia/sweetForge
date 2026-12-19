@@ -117,20 +117,20 @@ describe("OBJ PATTERN — GET/SET via _obj", () => {
     expect(ctx.globals.svx).toBe(9);
   });
 
-  it("position_obj('Player', 'x') gets position", () => {
+  it("transform_obj('Player') snapshot gets position x", () => {
     const ctx = makeCtx();
     runEvent(
-      parseScript('on run:\n    g.px = position_obj("Player", "x")'),
+      parseScript('on run:\n    g.px = transform_obj("Player")["x"]'),
       "event_run",
       ctx,
     );
     expect(ctx.globals.px).toBe(100);
   });
 
-  it("position_obj('Player', x=300) SETS position", () => {
+  it("transform_obj('Player', x=300, y=400) SETS position", () => {
     const ctx = makeCtx();
     runEvent(
-      parseScript('on run:\n    position_obj("Player", x=300, y=400)'),
+      parseScript('on run:\n    transform_obj("Player", x=300, y=400)'),
       "event_run",
       ctx,
     );
@@ -138,30 +138,30 @@ describe("OBJ PATTERN — GET/SET via _obj", () => {
     expect(ctx.objects[0].transform.y).toBe(400);
   });
 
-  it("color_obj('Player') gets sprite color", () => {
+  it("sprite_obj('Player') gets sprite color snapshot", () => {
     const ctx = makeCtx();
     runEvent(
-      parseScript('on run:\n    g.c = color_obj("Player")'),
+      parseScript('on run:\n    g.c = sprite_obj("Player")["color"]'),
       "event_run",
       ctx,
     );
     expect(ctx.globals.c).toBe("#ff0000");
   });
 
-  it("color_obj('Player', '#00ff00') SETS sprite color", () => {
+  it("sprite_obj('Player', color='#00ff00') SETS sprite color", () => {
     const ctx = makeCtx();
     runEvent(
-      parseScript('on run:\n    color_obj("Player", "#00ff00")'),
+      parseScript('on run:\n    sprite_obj("Player", color="#00ff00")'),
       "event_run",
       ctx,
     );
     expect(ctx.objects[0].components[0].color).toBe("#00ff00");
   });
 
-  it("text_obj('Player') gets text", () => {
+  it("text_obj('Player') gets text snapshot", () => {
     const ctx = makeCtx();
     runEvent(
-      parseScript('on run:\n    g.t = text_obj("Player")'),
+      parseScript('on run:\n    g.t = text_obj("Player")["text"]'),
       "event_run",
       ctx,
     );
@@ -204,10 +204,10 @@ describe("OBJ PATTERN — GET/SET via _obj", () => {
     expect(player._destroyed).toBe(true);
   });
 
-  it("create_obj('Player', x=50, y=60) creates clone", () => {
+  it("create('Player', x=50, y=60) creates clone", () => {
     const ctx = makeCtx();
     runEvent(
-      parseScript('on run:\n    create_obj("Player", x=50, y=60)'),
+      parseScript('on run:\n    create("Player", x=50, y=60)'),
       "event_run",
       ctx,
     );
@@ -217,31 +217,31 @@ describe("OBJ PATTERN — GET/SET via _obj", () => {
     expect(clones[0].transform.y).toBe(60);
   });
 
-  it("world_obj('Player') gets world position", () => {
+  it("get_world_x/y('Player') gets world position", () => {
     const ctx = makeCtx();
     runEvent(
-      parseScript('on run:\n    g.w = world_obj("Player")\n    g.wx = world_obj("Player", "wx")'),
+      parseScript('on run:\n    g.wx = get_world_x("Player")\n    g.wy = get_world_y("Player")'),
       "event_run",
       ctx,
     );
-    expect(ctx.globals.w.x).toBe(100);
     expect(ctx.globals.wx).toBe(100);
+    expect(ctx.globals.wy).toBe(50);
   });
 
-  it("scale_obj('Player', 'sX') gets scale", () => {
+  it("transform_obj('Player') snapshot gets scale sX", () => {
     const ctx = makeCtx();
     runEvent(
-      parseScript('on run:\n    g.sx = scale_obj("Player", "sX")'),
+      parseScript('on run:\n    g.sx = transform_obj("Player")["sX"]'),
       "event_run",
       ctx,
     );
     expect(ctx.globals.sx).toBe(2);
   });
 
-  it("scale_obj('Player', sX=10) SETS scale", () => {
+  it("transform_obj('Player', sX=10, sY=20) SETS scale", () => {
     const ctx = makeCtx();
     runEvent(
-      parseScript('on run:\n    scale_obj("Player", sX=10, sY=20)'),
+      parseScript('on run:\n    transform_obj("Player", sX=10, sY=20)'),
       "event_run",
       ctx,
     );
@@ -249,40 +249,40 @@ describe("OBJ PATTERN — GET/SET via _obj", () => {
     expect(ctx.objects[0].transform.sY).toBe(20);
   });
 
-  it("rotation_obj('Player') gets rotation", () => {
+  it("transform_obj('Player') snapshot gets rotation rot", () => {
     const ctx = makeCtx();
     runEvent(
-      parseScript('on run:\n    g.r = rotation_obj("Player")'),
+      parseScript('on run:\n    g.r = transform_obj("Player")["rot"]'),
       "event_run",
       ctx,
     );
-    expect(ctx.globals.r.rot).toBe(45);
+    expect(ctx.globals.r).toBe(45);
   });
 
-  it("rotation_obj('Player', 90) SETS rotation", () => {
+  it("transform_obj('Player', rot=90) SETS rotation", () => {
     const ctx = makeCtx();
     runEvent(
-      parseScript('on run:\n    rotation_obj("Player", 90)'),
+      parseScript('on run:\n    transform_obj("Player", rot=90)'),
       "event_run",
       ctx,
     );
     expect(ctx.objects[0].transform.rot).toBe(90);
   });
 
-  it("opacity_obj('Player') gets opacity", () => {
+  it("transform_obj('Player') snapshot gets opacity", () => {
     const ctx = makeCtx();
     runEvent(
-      parseScript('on run:\n    g.o = opacity_obj("Player")'),
+      parseScript('on run:\n    g.o = transform_obj("Player")["opacity"]'),
       "event_run",
       ctx,
     );
     expect(ctx.globals.o).toBe(0.5);
   });
 
-  it("opacity_obj('Player', 1) SETS opacity", () => {
+  it("transform_obj('Player', opacity=1) SETS opacity", () => {
     const ctx = makeCtx();
     runEvent(
-      parseScript('on run:\n    opacity_obj("Player", 1)'),
+      parseScript('on run:\n    transform_obj("Player", opacity=1)'),
       "event_run",
       ctx,
     );

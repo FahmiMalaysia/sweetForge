@@ -2,6 +2,7 @@
 
 import React, { useMemo, useState, useEffect, useRef } from "react";
 import { SCRIPT_ALL_FUNCTIONS, SCRIPT_EVENTS, SCRIPT_GLOBALS, SCRIPT_KEYWORDS, PROPERTY_GROUPS, OBJECT_PROPERTIES, SCRIPT_METHODS } from "@/lib/scriptApiRegistry";
+import { PROPERTY_SCHEMA_GROUPS, getPropertyField, getPropertyGroup } from "@/lib/propertySchemaRegistry";
 
 /**
  * AutocompletePopup — custom lightweight autocomplete untuk CodeEditor.
@@ -201,8 +202,58 @@ export function buildSuggestions(
   // Get text before cursor
   const before = code.slice(0, cursorPos);
 
-  // Find current word being typed (last token before cursor)
-  const wordMatch = before.match(/[a-zA-Z_][a-zA-Z0-9_]*(\.[a-zA-Z0-9_]*)?$/);
+  // Check if cursor is inside a property assignment right-hand side for an enum field.
+  // Example: self.rigidbody.bodyType = "dyn  or  Hero.transform.anchor =
+  const assignEnumMatch = before.match(/(?:^|[\s;])([a-zA-Z_][a-zA-Z0-9_]*(?:\.[a-zA-Z_][a-zA-Z0-9_]*)*)\.([a-zA-Z_][a-zA-Z0-9_]*)\s*=\s*(["']?)([^"',;\n\s]*)$/);
+  if (assignEnumMatch) {
+    const [, lhsBase, fieldName, quote, partialVal] = assignEnumMatch;
+    const baseParts = lhsBase.split(".");
+    const groupCandidate = baseParts[baseParts.length - 1];
+    const groupId = groupCandidate === "self" ? "transform" : groupCandidate;
+    const enumSugs = getEnumValueSuggestions(groupId, fieldName, partialVal.toLowerCase(), quote);
+    if (enumSugs.length > 0) {
+      return {
+        suggestions: enumSugs,
+        replaceStart: cursorPos - partialVal.length,
+        replaceEnd: cursorPos,
+      };
+    }
+  }
+
+  // Check if cursor is typing a component_type argument for add_component/remove_component/has_component.
+  const compArgMatch = before.match(/\b(add_component|remove_component|has_component)\s*\([^(),\n]+,\s*(["']?)([^"',)\s]*)$/);
+  if (compArgMatch) {
+    const [, fnName, quote, partialType] = compArgMatch;
+    const compSugs = getComponentTypeSuggestions(fnName, partialType.toLowerCase(), quote);
+    if (compSugs.length > 0) {
+      return {
+        suggestions: compSugs,
+        replaceStart: cursorPos - partialType.length,
+        replaceEnd: cursorPos,
+      };
+    }
+  }
+
+  // Check if cursor is typing an enum value for a keyword argument inside a function call.
+  // Example: rigidbody(bodyType="dyn  or  add_component("p", "rigidbody", bodyType=
+  const kwEnumMatch = before.match(/([a-zA-Z_][a-zA-Z0-9_]*)\s*\(([^()\n]*?)\b([a-zA-Z_][a-zA-Z0-9_]*)\s*=\s*(["']?)([^"',)\s]*)$/);
+  if (kwEnumMatch) {
+    const [, fnName, insideArgs, kwName, quote, partialVal] = kwEnumMatch;
+    const groupId = resolveCallSchemaGroupId(fnName, insideArgs);
+    if (groupId) {
+      const enumSugs = getEnumValueSuggestions(groupId, kwName, partialVal.toLowerCase(), quote);
+      if (enumSugs.length > 0) {
+        return {
+          suggestions: enumSugs,
+          replaceStart: cursorPos - partialVal.length,
+          replaceEnd: cursorPos,
+        };
+      }
+    }
+  }
+
+  // Find current word being typed (supports multi-level dot chains like self.rigidbody.gr)
+  const wordMatch = before.match(/[a-zA-Z_][a-zA-Z0-9_]*(?:\.[a-zA-Z0-9_]*)*$/);
   if (!wordMatch) {
     // Check if user just typed "on " → suggest event handlers
     if (/\bon\s+$/.test(before)) {
@@ -212,21 +263,19 @@ export function buildSuggestions(
         replaceEnd: cursorPos,
       };
     }
-    // If cursor is inside a function call after comma/space, suggest kwargs immediately.
-    const callMatchNoWord = before.match(/([a-zA-Z_][a-zA-Z0-9_]*)\s*\([^()\n]*[,\s]$/);
+    // If cursor is inside a function call right after '(', ',' or space, suggest kwargs immediately.
+    const callMatchNoWord = before.match(/([a-zA-Z_][a-zA-Z0-9_]*)\s*\((?:[^()\n]*[,\s])?$/);
     if (callMatchNoWord) {
-      const fn = SCRIPT_ALL_FUNCTIONS.find((f) => f.name === callMatchNoWord[1]);
-      if (fn?.kwargs?.length) {
-        return {
-          suggestions: fn.kwargs.map((kw) => ({
-            label: `${kw.name}=`,
-            insertText: `${kw.name}=`,
-            detail: kw.detail || fn.detail,
-            category: "keyword" as const,
-          })),
-          replaceStart: cursorPos,
-          replaceEnd: cursorPos,
-        };
+      const argsSoFar = before.slice(before.lastIndexOf("(") + 1);
+      if (!isInsideUnclosedString(argsSoFar)) {
+        const kwSugs = getCallKwargSuggestions(callMatchNoWord[1], argsSoFar, "");
+        if (kwSugs.length > 0) {
+          return {
+            suggestions: kwSugs,
+            replaceStart: cursorPos,
+            replaceEnd: cursorPos,
+          };
+        }
       }
     }
     return null;
@@ -235,26 +284,25 @@ export function buildSuggestions(
   const word = wordMatch[0];
   const wordStart = cursorPos - word.length;
 
-  // Function keyword-argument suggestions.
+  // Event handler context: `on ui_` returns matching events (incl. bare & named UI events).
+  if (/\bon\s+[a-zA-Z_]*$/.test(before)) {
+    const partialEv = word.toLowerCase();
+    const matchedEvents = EVENT_SUGGESTIONS.filter(
+      (ev) => ev.insertText.toLowerCase().includes(partialEv),
+    );
+    if (matchedEvents.length > 0) {
+      return { suggestions: matchedEvents, replaceStart: wordStart, replaceEnd: cursorPos };
+    }
+  }
+
+  // Function keyword-argument suggestions (incl. registry aliases & add_component kwargs).
   // Example: velocity_obj("player", v  -> vx=, vy=, vrot=
   const callPrefix = before.slice(0, wordStart);
-  const callMatch = callPrefix.match(/([a-zA-Z_][a-zA-Z0-9_]*)\s*\([^()\n]*$/);
-  if (callMatch && !word.includes(".")) {
-    const fnName = callMatch[1];
-    const fn = SCRIPT_ALL_FUNCTIONS.find((f) => f.name === fnName);
-    if (fn?.kwargs?.length) {
-      const partialKw = word.toLowerCase();
-      const kwSuggestions = fn.kwargs
-        .filter((kw) => kw.name.toLowerCase().includes(partialKw))
-        .map((kw) => ({
-          label: `${kw.name}=`,
-          insertText: `${kw.name}=`,
-          detail: kw.detail || fn.detail,
-          category: "keyword" as const,
-        }));
-      if (kwSuggestions.length > 0) {
-        return { suggestions: kwSuggestions, replaceStart: wordStart, replaceEnd: cursorPos };
-      }
+  const callMatch = callPrefix.match(/([a-zA-Z_][a-zA-Z0-9_]*)\s*\(([^()\n]*)$/);
+  if (callMatch && !word.includes(".") && !isInsideUnclosedString(callMatch[2])) {
+    const kwSuggestions = getCallKwargSuggestions(callMatch[1], callMatch[2], word.toLowerCase());
+    if (kwSuggestions.length > 0) {
+      return { suggestions: kwSuggestions, replaceStart: wordStart, replaceEnd: cursorPos };
     }
   }
 
@@ -305,112 +353,113 @@ export function buildSuggestions(
     };
   }
 
-  // === self. AUTOCOMPLETE — OBJECT PROPERTIES + HIERARCHY ===
-  // When user types "self.", suggest:
-  //   1. props (if sibling scripts defined self.props.X)
-  //   2. parent / parent(N) (hierarchy traversal)
-  //   3. self.props.X (individual prop names from sibling scripts)
-  // This helps users discover what data exists on the parent, reducing
-  // confusion when multiple scripts share the same parent object.
+  // === self. AUTOCOMPLETE — OBJECT PROPERTIES + COMPONENT GROUPS + HIERARCHY ===
+  // Derived directly from scriptApiRegistry & propertySchemaRegistry (strictly scriptVisible).
   if (word.startsWith("self.")) {
-    const partial = word.slice(5).toLowerCase(); // after "self."
-    const suggestions: Suggestion[] = [];
+    const afterSelf = word.slice(5);
+    if (afterSelf.includes(".")) {
+      const selfParts = afterSelf.split(".");
+      const lastSeg = selfParts[selfParts.length - 1].toLowerCase();
+      const groupSeg = selfParts[selfParts.length - 2];
+      const basePath = `self.${selfParts.slice(0, -1).join(".")}`;
+      if (groupSeg === "props") {
+        const propSugs = (context.propsVars || [])
+          .filter((prop) => prop.toLowerCase().includes(lastSeg))
+          .map((prop) => ({
+            label: `${basePath}.${prop}`,
+            insertText: prop,
+            detail: "object property (from sibling script)",
+            category: "global" as const,
+          }));
+        return {
+          suggestions: propSugs,
+          replaceStart: cursorPos - lastSeg.length,
+          replaceEnd: cursorPos,
+        };
+      }
+      const groupSugs = getGroupFieldSuggestions(groupSeg, lastSeg, basePath);
+      if (groupSugs.length === 0) return null;
+      return {
+        suggestions: groupSugs,
+        replaceStart: cursorPos - lastSeg.length,
+        replaceEnd: cursorPos,
+      };
+    }
 
-    // Suggest individual props.X names from sibling scripts
+    const partial = afterSelf.toLowerCase();
+    const suggestions: Suggestion[] = [];
+    const seenSelf = new Set<string>();
+    const addSelf = (s: Suggestion) => {
+      if (seenSelf.has(s.label)) return;
+      seenSelf.add(s.label);
+      suggestions.push(s);
+    };
+
+    // Individual props.X names from sibling scripts
     if (context.propsVars && context.propsVars.length > 0) {
       for (const prop of context.propsVars) {
         if (prop.toLowerCase().includes(partial)) {
-          suggestions.push({
+          addSelf({
             label: `self.props.${prop}`,
             insertText: `props.${prop}`,
             detail: "object property (from sibling script)",
-            category: "global" as const,
+            category: "global",
           });
         }
       }
     }
 
-    // Suggest `props` itself (if no specific props yet, or as a starting point)
-    if ("props".includes(partial)) {
-      suggestions.push({
-        label: "self.props",
-        insertText: "props",
-        detail: "object properties (self.props.NAME)",
-        category: "builtin_var" as const,
-      });
-    }
-
-    // Suggest `parent` (immediate parent access)
-    if ("parent".includes(partial)) {
-      suggestions.push({
-        label: "self.parent",
-        insertText: "parent",
-        detail: "immediate parent object",
-        category: "builtin_var" as const,
-      });
-    }
-
-    // Suggest `parent(N)` for multi-level traversal
-    if ("parent".includes(partial)) {
-      suggestions.push({
-        label: "self.parent(1)",
-        insertText: "parent(1)",
-        detail: "parent at depth N (1=parent, 2=grandparent, ...)",
-        category: "builtin_var" as const,
-      });
-    }
-
-    // Suggest `child` (immediate first child access)
-    if ("child".includes(partial)) {
-      suggestions.push({
-        label: "self.child",
-        insertText: "child",
-        detail: "first child object",
-        category: "builtin_var" as const,
-      });
-    }
-
-    // Suggest `child(N)` for multi-level child traversal
-    if ("child".includes(partial)) {
-      suggestions.push({
-        label: "self.child(1)",
-        insertText: "child(1)",
-        detail: "child at depth N (1=first child, 2=grandchild, ...)",
-        category: "builtin_var" as const,
-      });
-    }
-
-    // Suggest common self attributes
-    const selfAttrs = [
-      { name: "name", detail: "object name (string)" },
-      { name: "x", detail: "position X (local)" },
-      { name: "y", detail: "position Y (local)" },
-      { name: "sX", detail: "scale X / width" },
-      { name: "sY", detail: "scale Y / height" },
-      { name: "rot", detail: "rotation (degrees)" },
-      { name: "world_x", detail: "world position X (parent-relative + parent offset)" },
+    // Hierarchy traversal helpers
+    const hierarchyEntries = [
+      { name: "parent(1)", detail: "parent at depth N (1=parent, 2=grandparent, ...)" },
+      { name: "child", detail: "first child object" },
+      { name: "child(1)", detail: "child at depth N (1=first child, 2=grandchild, ...)" },
+      { name: "world_x", detail: "world position X" },
       { name: "world_y", detail: "world position Y" },
-      { name: "opacity", detail: "opacity 0..1" },
-      { name: "visible", detail: "visibility (bool)" },
-      { name: "children", detail: "child objects array" },
-      { name: "components", detail: "components array" },
-      { name: "tags", detail: "tags array" },
-      { name: "layer", detail: "layer name (string)" },
-      { name: "grounded", detail: "is grounded? (bool)" },
     ];
-    for (const attr of selfAttrs) {
-      if (attr.name.toLowerCase().includes(partial)) {
-        suggestions.push({
-          label: `self.${attr.name}`,
-          insertText: attr.name,
-          detail: attr.detail,
-          category: "builtin_var" as const,
-        });
+    for (const h of hierarchyEntries) {
+      if (h.name.toLowerCase().includes(partial)) {
+        addSelf({ label: `self.${h.name}`, insertText: h.name, detail: h.detail, category: "builtin_var" });
       }
     }
 
+    // All public object properties & script-visible component/config groups from registry
+    for (const prop of OBJECT_PROPERTIES) {
+      if (prop.name.startsWith("_")) continue;
+      if (prop.name.toLowerCase().includes(partial)) {
+        addSelf({
+          label: `self.${prop.name}`,
+          insertText: prop.name,
+          detail: prop.detail,
+          category: "builtin_var",
+        });
+      }
+    }
+    // Transform direct fields (canonical first, then aliases)
+    const txSugs = getGroupFieldSuggestions("transform", partial, "self");
+    for (const prop of txSugs.filter((s) => !s.detail?.startsWith("alias of "))) {
+      addSelf({ label: prop.label, insertText: prop.insertText, detail: prop.detail, category: "builtin_var" });
+    }
+    // Public group aliases (e.g. self.ui, self.ui_control, self.scene_instance)
+    for (const group of PROPERTY_SCHEMA_GROUPS) {
+      if (!group.scriptVisible || group.kind === "object" || group.id === "clip") continue;
+      for (const alias of group.aliases || []) {
+        if (alias.toLowerCase().includes(partial)) {
+          addSelf({
+            label: `self.${alias}`,
+            insertText: alias,
+            detail: `${group.id} alias`,
+            category: "builtin_var",
+          });
+        }
+      }
+    }
+    for (const prop of txSugs.filter((s) => s.detail?.startsWith("alias of "))) {
+      addSelf({ label: prop.label, insertText: prop.insertText, detail: prop.detail, category: "builtin_var" });
+    }
+
     return {
-      suggestions: suggestions.slice(0, 20),
+      suggestions: suggestions.slice(0, 80),
       replaceStart: wordStart + 5, // after "self."
       replaceEnd: cursorPos,
     };
@@ -436,36 +485,15 @@ export function buildSuggestions(
     }
   }
 
-  // Built-in functions
+  // Built-in functions (single pass over SCRIPT_ALL_FUNCTIONS; math keeps "math" category without duplicates)
   for (const fn of BUILTIN_FUNCTIONS) {
     if (fn.name.toLowerCase().includes(partial)) {
       all.push({
         label: fn.name + (fn.snippet || "()"),
         insertText: fn.name,
         detail: fn.detail,
-        category: "function",
+        category: fn.category === "math" ? "math" : "function",
       });
-    }
-  }
-
-  // Math functions
-  for (const m of MATH_FUNCTIONS) {
-    if (m.toLowerCase().includes(partial)) {
-      all.push({
-        label: m + "()",
-        insertText: m,
-        detail: "math",
-        category: "math",
-      });
-    }
-  }
-
-  // Event handlers (when typing after "on ")
-  if (/\bon\s+[a-zA-Z_]*$/.test(before)) {
-    for (const ev of EVENT_SUGGESTIONS) {
-      if (ev.insertText.toLowerCase().includes(partial)) {
-        all.push(ev);
-      }
     }
   }
 
@@ -483,44 +511,33 @@ export function buildSuggestions(
 
   // === DYNAMIC DOT NOTATION SUGGESTIONS — multi-level ===
   // Level 1: "player" → suggest "node.player" (full path)
-  // Level 2: "node.player." → suggest transform, velocity, sprite, rigidbody, collision, etc.
-  // Level 3+: "node.player.transform." → suggest x, y, sX, sY, rot, opacity
-  //           "node.player.rigidbody.gr" → suggest gravity, bodyType, sensorType
-  //           "node.player.collision." → suggest width, height, offsetX, collisionType
+  // Level 2: "node.player." → suggest transform, velocity, sprite, rigidbody, collision, ui_control, etc.
+  // Level 3+: "node.player.transform." → suggest x, y, sX, sY, rot, opacity + valid aliases
+  //           "node.player.rigidbody.gr" → suggest gravity, bodyType, body_type, sensorType
   if (word.includes(".")) {
     const pathParts = word.split(".");
     const lastSeg = pathParts[pathParts.length - 1].toLowerCase();
     const basePath = pathParts.slice(0, -1).join(".");
 
-    // Property definitions for each component / object type
-    const PROP_DEFS: Record<string, {name: string, detail: string}[]> = PROPERTY_GROUPS;
-
-    // Reserved words for object access (level 2)
-    const RESERVED = OBJECT_PROPERTIES;
-
     // Check if basePath matches a known object path (case-insensitive)
     const basePathLower = basePath.toLowerCase();
     const baseObj = context.objectNames.find(o => o.name.toLowerCase() === basePathLower);
 
-    // Level 3+: basePath ends with reserved word (transform/sprite/rigidbody/collision/etc.)
-    // e.g. "node.player.transform" → suggest x, y, sX, sY
+    // Level 3+: basePath ends with a scriptVisible schema group (canonical or alias) or virtual group
     const baseSegs = basePath.split(".");
-    const lastBaseSeg = baseSegs[baseSegs.length - 1].toLowerCase();
-    if (PROP_DEFS[lastBaseSeg]) {
-      // basePath is "node.player.transform" → suggest transform properties
-      for (const prop of PROP_DEFS[lastBaseSeg]) {
-        if (prop.name.toLowerCase().includes(lastSeg)) {
-          all.push({
-            label: `${basePath}.${prop.name}`,
-            insertText: prop.name,
-            detail: prop.detail,
-            category: "object",
-          });
-        }
-      }
+    const lastBaseSeg = baseSegs[baseSegs.length - 1];
+    const schemaGroup = getPropertyGroup(lastBaseSeg);
+    if (schemaGroup && !schemaGroup.scriptVisible) {
+      // Explicitly block non-scriptVisible groups (e.g. `Hero.script.`).
+      return null;
+    }
+    const groupFields = getGroupFieldSuggestions(lastBaseSeg, lastSeg, basePath);
+    if (schemaGroup || PROPERTY_GROUPS[lastBaseSeg.toLowerCase()]) {
+      all.push(...groupFields);
     } else if (baseObj) {
-      // Level 2: basePath matches object → suggest reserved words (transform, sprite, etc.)
-      for (const r of RESERVED) {
+      // Level 2: basePath matches object → suggest scriptVisible properties + group aliases
+      for (const r of OBJECT_PROPERTIES) {
+        if (r.name.startsWith("_")) continue;
         if (r.name.toLowerCase().includes(lastSeg)) {
           all.push({
             label: `${baseObj.name}.${r.name}`,
@@ -528,6 +545,19 @@ export function buildSuggestions(
             detail: r.detail,
             category: "object",
           });
+        }
+      }
+      for (const group of PROPERTY_SCHEMA_GROUPS) {
+        if (!group.scriptVisible || group.kind === "object" || group.id === "clip") continue;
+        for (const alias of group.aliases || []) {
+          if (alias.toLowerCase().includes(lastSeg)) {
+            all.push({
+              label: `${baseObj.name}.${alias}`,
+              insertText: alias,
+              detail: `${group.id} alias`,
+              category: "object",
+            });
+          }
         }
       }
     } else if (pathParts.length === 2) {
@@ -655,35 +685,213 @@ export function buildSuggestions(
     }
   }
 
-  // Sort: prefix matches first, then alphabetical
-  all.sort((a, b) => {
+  // Deduplicate + sort: prefix matches first, then alphabetical
+  const deduped: Suggestion[] = [];
+  const seenKey = new Set<string>();
+  for (const s of all) {
+    const key = `${s.category}:${s.label}`;
+    if (seenKey.has(key)) continue;
+    seenKey.add(key);
+    deduped.push(s);
+  }
+  deduped.sort((a, b) => {
     const aStarts = a.insertText.toLowerCase().startsWith(partial) ? 0 : 1;
     const bStarts = b.insertText.toLowerCase().startsWith(partial) ? 0 : 1;
     if (aStarts !== bStarts) return aStarts - bStarts;
     return a.insertText.localeCompare(b.insertText);
   });
 
-  if (all.length === 0) return null;
+  if (deduped.length === 0) return null;
+  const replaceStart = word.includes(".") ? cursorPos - (word.split(".").pop()?.length || 0) : wordStart;
   return {
-    suggestions: all.slice(0, 40),
-    replaceStart: wordStart,
+    suggestions: deduped.slice(0, 40),
+    replaceStart,
     replaceEnd: cursorPos,
   };
 }
 
-// ====== Suggestion data ======
+// ====== Suggestion data (derived strictly from registry) ======
 
-const BUILTIN_GLOBAL_VARS = SCRIPT_GLOBALS.map((g) => ({ name: g.name, detail: g.detail }));
+const BUILTIN_GLOBAL_VARS = SCRIPT_GLOBALS
+  .filter((g) => !g.name.startsWith("_"))
+  .map((g) => ({ name: g.name, detail: g.detail }));
 
 const BUILTIN_FUNCTIONS = SCRIPT_ALL_FUNCTIONS.map((fn) => ({
   name: fn.name,
+  category: fn.category,
   detail: fn.detail,
   snippet: fn.snippet || "()",
 }));
 
-const MATH_FUNCTIONS = SCRIPT_ALL_FUNCTIONS
-  .filter((fn) => fn.category === "math")
-  .map((fn) => fn.name);
+const UNIFIED_FN_GROUP_ID = new Map<string, string>();
+for (const group of PROPERTY_SCHEMA_GROUPS) {
+  if (!group.scriptVisible) continue;
+  UNIFIED_FN_GROUP_ID.set(group.fnPrefix, group.id);
+  UNIFIED_FN_GROUP_ID.set(`${group.fnPrefix}_obj`, group.id);
+  UNIFIED_FN_GROUP_ID.set(`${group.fnPrefix}_obj_by_id`, group.id);
+}
+
+function isInsideUnclosedString(argsText: string): boolean {
+  let quote: string | null = null;
+  for (let i = 0; i < argsText.length; i++) {
+    const ch = argsText[i];
+    if (quote) {
+      if (ch === "\\" && i + 1 < argsText.length) { i++; continue; }
+      if (ch === quote) quote = null;
+    } else if (ch === '"' || ch === "'") {
+      quote = ch;
+    }
+  }
+  return quote !== null;
+}
+
+function resolveCallSchemaGroupId(fnName: string, insideArgs: string): string | undefined {
+  const direct = UNIFIED_FN_GROUP_ID.get(fnName);
+  if (direct) return direct;
+  if (fnName === "add_component") {
+    const compMatch = insideArgs.match(/^[^,]+,\s*["']([^"']+)["']\s*,/);
+    if (compMatch) {
+      const grp = getPropertyGroup(compMatch[1]);
+      if (grp?.kind === "component" && grp.scriptVisible) return grp.id;
+    }
+  }
+  return undefined;
+}
+
+function getCallKwargSuggestions(fnName: string, insideArgs: string, partialLower: string): Suggestion[] {
+  const out: Suggestion[] = [];
+  const seen = new Set<string>();
+  const pushKw = (name: string, detail?: string) => {
+    if (name.startsWith("_") || seen.has(name)) return;
+    if (!name.toLowerCase().includes(partialLower)) return;
+    seen.add(name);
+    out.push({ label: `${name}=`, insertText: `${name}=`, detail, category: "keyword" });
+  };
+
+  const fn = SCRIPT_ALL_FUNCTIONS.find((f) => f.name === fnName);
+  const schemaGroupId = resolveCallSchemaGroupId(fnName, insideArgs);
+  const schemaGroup = schemaGroupId ? getPropertyGroup(schemaGroupId) : undefined;
+
+  if (schemaGroup && schemaGroup.scriptVisible) {
+    // Canonical writable kwargs first
+    for (const f of schemaGroup.fields) {
+      if (!f.scriptVisible || f.readOnly) continue;
+      const enumHint = f.choices?.length ? ` [${f.choices.join("|")}]` : "";
+      pushKw(f.key, `${f.detail}${enumHint}`);
+    }
+    // Valid aliases from propertySchemaRegistry (without duplicating metadata)
+    for (const f of schemaGroup.fields) {
+      if (!f.scriptVisible || f.readOnly || !f.aliases?.length) continue;
+      for (const alias of f.aliases) {
+        if (alias.startsWith("_")) continue;
+        pushKw(alias, `alias of ${f.key} — ${f.detail}`);
+      }
+    }
+    return out;
+  }
+
+  if (fn?.kwargs?.length) {
+    for (const kw of fn.kwargs) {
+      pushKw(kw.name, kw.detail || fn.detail);
+    }
+  }
+  return out;
+}
+
+function getEnumValueSuggestions(
+  groupIdOrAlias: string,
+  fieldName: string,
+  partialLower: string,
+  quoteChar: string,
+): Suggestion[] {
+  const group = getPropertyGroup(groupIdOrAlias);
+  if (!group || !group.scriptVisible) return [];
+  const field = getPropertyField(group.id, fieldName);
+  if (!field || !field.scriptVisible || field.readOnly || !field.choices?.length) return [];
+  const q = quoteChar || '"';
+  return field.choices
+    .filter((c) => c.toLowerCase().includes(partialLower))
+    .map((choice) => ({
+      label: `${q}${choice}${q}`,
+      insertText: quoteChar ? choice : `${q}${choice}${q}`,
+      detail: `${group.id}.${field.key} enum`,
+      category: "keyword" as const,
+    }));
+}
+
+function getComponentTypeSuggestions(
+  fnName: string,
+  partialLower: string,
+  quoteChar: string,
+): Suggestion[] {
+  const includeScript = fnName === "has_component";
+  const q = quoteChar || '"';
+  return PROPERTY_SCHEMA_GROUPS
+    .filter((g) => g.kind === "component" && (includeScript || g.scriptVisible))
+    .filter((g) => g.id.toLowerCase().includes(partialLower))
+    .map((g) => ({
+      label: `${q}${g.id}${q}`,
+      insertText: quoteChar ? g.id : `${q}${g.id}${q}`,
+      detail: includeScript && !g.scriptVisible ? "read-only check (cannot add/remove)" : `${g.id} component`,
+      category: "keyword" as const,
+    }));
+}
+
+function getGroupFieldSuggestions(
+  groupIdOrAlias: string,
+  partialLower: string,
+  labelPrefix: string,
+): Suggestion[] {
+  const out: Suggestion[] = [];
+  const seen = new Set<string>();
+  const schemaGroup = getPropertyGroup(groupIdOrAlias);
+  if (schemaGroup) {
+    if (!schemaGroup.scriptVisible) return [];
+    for (const f of schemaGroup.fields) {
+      if (!f.scriptVisible) continue;
+      const enumHint = f.choices?.length ? ` [${f.choices.join("|")}]` : "";
+      if (f.key.toLowerCase().includes(partialLower) && !seen.has(f.key)) {
+        seen.add(f.key);
+        out.push({
+          label: `${labelPrefix}.${f.key}`,
+          insertText: f.key,
+          detail: `${f.detail}${enumHint}`,
+          category: "object",
+        });
+      }
+      for (const alias of f.aliases || []) {
+        if (alias.startsWith("_")) continue;
+        if (alias.toLowerCase().includes(partialLower) && !seen.has(alias)) {
+          seen.add(alias);
+          out.push({
+            label: `${labelPrefix}.${alias}`,
+            insertText: alias,
+            detail: `alias of ${f.key} — ${f.detail}`,
+            category: "object",
+          });
+        }
+      }
+    }
+    return out;
+  }
+
+  const virtualProps = PROPERTY_GROUPS[groupIdOrAlias.toLowerCase()];
+  if (virtualProps) {
+    for (const prop of virtualProps) {
+      if (prop.name.startsWith("_")) continue;
+      if (prop.name.toLowerCase().includes(partialLower) && !seen.has(prop.name)) {
+        seen.add(prop.name);
+        out.push({
+          label: `${labelPrefix}.${prop.name}`,
+          insertText: prop.name,
+          detail: prop.detail,
+          category: "object",
+        });
+      }
+    }
+  }
+  return out;
+}
 
 const EVENT_SUGGESTIONS: Suggestion[] = SCRIPT_EVENTS.map((ev) => ({
   label: ev.insertText,

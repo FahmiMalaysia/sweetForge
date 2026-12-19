@@ -53,7 +53,7 @@
  */
 
 import { evalExpr } from "./evalUtils";
-import { requestWheelJoint, setWheelJointMotor, setWheelJointLimits } from "./physicsWorld";
+import { requestWheelJoint, setWheelJointMotor, setWheelJointLimits, hasWheelJoint, clearWheelJoint, syncPhysicsBodies } from "./physicsWorld";
 import { parseRichText } from "./richText";
 import { hasGameTranslation, resolveGameLocale, translateGameText, type GameLocalizationSettings } from "./gameI18n";
 import { testCollision, aabbBounds } from "./collisionMath";
@@ -63,10 +63,24 @@ import {
   requireObjectFound,
   requireSoundFound,
   requireNumber,
+  suggestObjectName,
   type ErrorReporterCtx,
   drainEngineDiagnostics } from "./errorReporter";
-import { isScriptOnlyObject } from "./objectFactories";
+import { isScriptOnlyObject, createComponent, maybeAddCollisionForRigidbody } from "./objectFactories";
 import { composeChildWorld, childLocalFromWorld } from "./childUtils";
+import {
+  applyFieldSideEffects,
+  applyGroupKwargs,
+  findSimilarField,
+  getPropertyBySchema,
+  getPropertyField,
+  getPropertyGroup,
+  isInternalOrBlockedFieldName,
+  readGroupSnapshot,
+  setPropertyBySchema,
+  validateAndNormalizeFieldValue,
+  type SchemaDiagnosticCtx,
+} from "./propertySchemaRegistry";
 
 export type Token = {
   type: "keyword" | "ident" | "number" | "string" | "op" | "newline" | "indent" | "eof";
@@ -1373,6 +1387,10 @@ function mapEventName(name: string): string {
     anim_finish: "event_animation_finish",
     scene_enter: "event_scene_enter",
     scene_exit: "event_scene_exit",
+    ui_change: "event_ui_change",
+    ui_submit: "event_ui_submit",
+    ui_focus: "event_ui_focus",
+    ui_blur: "event_ui_blur",
     stop: "event_stop",
     pause: "event_pause",
     resume: "event_resume",
@@ -1520,7 +1538,41 @@ class BreakSignal {}
 class ContinueSignal {}
 class ReturnSignal { value: any; constructor(v: any) { this.value = v; } }
 
-const COMPONENT_TYPES = new Set(["sprite", "rigidbody", "collision", "text", "animation", "script"]);
+const COMPONENT_TYPES = new Set(["sprite", "rigidbody", "collision", "text", "animation", "wheel", "script"]);
+
+const schemaGroupMeta = new WeakMap<object, { groupId: string; owner: any }>();
+
+const OBJECT_CONFIG_KEYS = new Set(["uiControl", "grid", "tilemap", "parallax", "scroll", "sceneInstance"]);
+
+function makeSchemaCtx(ctx?: Ctx): SchemaDiagnosticCtx {
+  return {
+    warn: (msg) => {
+      if (ctx) reportWarning(ctx, msg);
+    },
+    onMutate: (effect, owner, container) => {
+      if ((effect === "clear_wheel_joint" || (effect === "rebuild_physics" && container?.type === "wheel")) && owner?.id) {
+        clearWheelJoint(owner.id);
+      }
+    },
+  };
+}
+
+function registerSchemaContainer(obj: any, groupId: string, owner: any): any {
+  if (obj && typeof obj === "object") {
+    schemaGroupMeta.set(obj, { groupId, owner });
+  }
+  return obj;
+}
+
+function resolveSubObjectGroup(target: any): { groupId: string; owner: any } | null {
+  if (!target || typeof target !== "object") return null;
+  const tracked = schemaGroupMeta.get(target);
+  if (tracked) return tracked;
+  if (typeof target.type === "string" && COMPONENT_TYPES.has(target.type)) {
+    return { groupId: target.type, owner: null };
+  }
+  return null;
+}
 
 type EngineProxy = { __engineProxy: "position" | "scale" | "size"; __target: any };
 
@@ -1978,35 +2030,30 @@ function callBuiltinMethod(target: any, methodName: string, args: any[], kwargs:
 }
 
 function getTransformAlias(t: any, name: string): any {
-  switch (name) {
-    case "x": case "position_x": case "local_x": return t.x;
-    case "y": case "position_y": case "local_y": return t.y;
-    case "sX": case "sx": case "scale_x": case "width": case "w": return t.sX;
-    case "sY": case "sy": case "scale_y": case "height": case "h": return t.sY;
-    case "rot": case "rotation": case "angle": return t.rot;
-    case "opacity": case "alpha": return t.opacity ?? 1;
-    case "z": case "zIndex": case "z_index": return t.z ?? 0;
-    case "ui": case "screen_space": return !!t.ui;
-    case "anchor": return t.anchor ?? "free";
-    case "visible": case "visibility": return t.visible !== false;
-    default: return t[name];
+  const field = getPropertyField("transform", name);
+  if (field && field.scriptVisible) {
+    const val = t[field.key];
+    return val !== undefined ? val : field.defaultValue;
   }
+  if (isInternalOrBlockedFieldName(name)) return undefined;
+  return t[name];
 }
 
-function setTransformAlias(t: any, name: string, value: any): boolean {
-  switch (name) {
-    case "x": case "position_x": case "local_x": t.x = Number(value); return true;
-    case "y": case "position_y": case "local_y": t.y = Number(value); return true;
-    case "sX": case "sx": case "scale_x": case "width": case "w": t.sX = Number(value); return true;
-    case "sY": case "sy": case "scale_y": case "height": case "h": t.sY = Number(value); return true;
-    case "rot": case "rotation": case "angle": t.rot = Number(value); return true;
-    case "opacity": case "alpha": t.opacity = Math.max(0, Math.min(1, Number(value))); return true;
-    case "z": case "zIndex": case "z_index": t.z = Number(value); return true;
-    case "ui": case "screen_space": t.ui = Boolean(value); return true;
-    case "anchor": t.anchor = String(value || "free"); return true;
-    case "visible": case "visibility": t.visible = Boolean(value); return true;
-    default: return false;
+function setTransformAlias(t: any, name: string, value: any, ctx?: Ctx): boolean {
+  const field = getPropertyField("transform", name);
+  if (!field) return false;
+  if (!field.scriptVisible || field.readOnly) {
+    if (ctx) reportWarning(ctx, `Property "transform.${name}" cannot be modified by script.`);
+    return true;
   }
+  const check = validateAndNormalizeFieldValue(field, value);
+  if (!check.ok) {
+    if (ctx) reportWarning(ctx, check.warning);
+    return true;
+  }
+  if (check.warning && ctx) reportWarning(ctx, check.warning);
+  t[field.key] = check.value;
+  return true;
 }
 
 /**
@@ -2104,7 +2151,7 @@ export function runtimeGetAttr(target: any, name: string, ctx?: Ctx): any {
     if (name === "position" || name === "pos") return { __engineProxy: "position", __target: target };
     if (name === "scale") return { __engineProxy: "scale", __target: target };
     if (name === "size") return { __engineProxy: "size", __target: target };
-    if (name === "transform") return t;
+    if (name === "transform") return registerSchemaContainer(t, "transform", target);
     if (name === "children") return target.children || [];
     // self.child → returns the FIRST child (or null if no children).
     // For multi-level: self.child(2) — see callBuiltinMethod case "child".
@@ -2152,7 +2199,47 @@ export function runtimeGetAttr(target: any, name: string, ctx?: Ctx): any {
     if (name === "grounded" || name === "is_grounded") return !!target._grounded;
     if (name === "ground_id") return target._groundId || "";
     if (name === "ground_name") return target._groundName || "";
-    if (COMPONENT_TYPES.has(name)) return (target.components || []).find((c: any) => c.type === name) || null;
+
+    // Block internal / editor-only fields (`_*`, `allowAddComponent`, `script`, etc.)
+    if (isInternalOrBlockedFieldName(name)) {
+      if (ctx) reportWarning(ctx, `Property "${name}" is internal and not exposed to scripts.`);
+      return undefined;
+    }
+    const objField = getPropertyField("object", name);
+    if (objField) {
+      if (!objField.scriptVisible) {
+        if (ctx) reportWarning(ctx, `Property "${name}" is internal and not exposed to scripts.`);
+        return undefined;
+      }
+      return target[objField.key] !== undefined ? target[objField.key] : objField.defaultValue;
+    }
+
+    // Object configuration containers (uiControl, grid, tilemap, parallax, scroll, sceneInstance)
+    if (OBJECT_CONFIG_KEYS.has(name) || name === "ui_control" || name === "scene_instance") {
+      const grp = getPropertyGroup(name);
+      if (grp && grp.scriptVisible && grp.objectKey) {
+        const cfg = target[grp.objectKey];
+        return cfg ? registerSchemaContainer(cfg, grp.id, target) : null;
+      }
+    }
+
+    // Clip fields stored directly on RenderObject
+    const clipField = getPropertyField("clip", name);
+    if (clipField && clipField.scriptVisible && (target.type === "clip" || target.clipShape !== undefined)) {
+      const val = target[clipField.key];
+      return val !== undefined ? val : clipField.defaultValue;
+    }
+
+    // Component access (`obj.sprite`, `obj.wheel`, etc.); `script` blocked from public script API.
+    if (COMPONENT_TYPES.has(name)) {
+      const compGroup = getPropertyGroup(name);
+      if (compGroup && !compGroup.scriptVisible) {
+        if (ctx) reportWarning(ctx, `Component "${name}" is internal and not exposed to scripts.`);
+        return undefined;
+      }
+      const comp = (target.components || []).find((c: any) => c.type === name) || null;
+      return comp ? registerSchemaContainer(comp, name, target) : null;
+    }
 
     // Child access: node.enemy
     const child = (target.children || []).find((c: any) => c.name === name) ||
@@ -2166,24 +2253,32 @@ export function runtimeGetAttr(target: any, name: string, ctx?: Ctx): any {
     return getTransformAlias(target, name);
   }
 
-  // Component/object direct property aliases
-  if (typeof target === "object") {
-    if (target.type === "sprite") {
-      if (name === "url" || name === "image" || name === "asset") return target.assetUrl;
-      if (name === "stretch") return !!target.stretch;
+  // Schema-driven read untuk komponen & object configuration containers
+  const subGroupMeta = resolveSubObjectGroup(target);
+  if (subGroupMeta) {
+    const group = getPropertyGroup(subGroupMeta.groupId);
+    if (!group || !group.scriptVisible) {
+      if (ctx) reportWarning(ctx, `Property group "${subGroupMeta.groupId}" is internal and not exposed to scripts.`);
+      return undefined;
     }
-    if (target.type === "rigidbody") {
-      if (name === "body" || name === "body_type" || name === "bodyType") return target.bodyType;
-      if (name === "sensor" || name === "sensor_type" || name === "sensorType") return target.sensorType;
+    if (isInternalOrBlockedFieldName(name)) {
+      if (ctx) reportWarning(ctx, `Property "${group.id}.${name}" is internal and not exposed to scripts.`);
+      return undefined;
     }
-    if (target.type === "collision") {
-      if (name === "kind" || name === "shape" || name === "collision_type" || name === "collisionType") return target.collisionType;
+    const field = getPropertyField(group.id, name);
+    if (!field) {
+      const hint = findSimilarField(group, name);
+      if (ctx) {
+        reportWarning(ctx, `Unknown property "${name}" on "${group.id}".${hint ? ` Did you mean "${hint}"?` : ""}`);
+      }
+      return undefined;
     }
-    if (target.type === "text") {
-      if (name === "value" || name === "content") return target.text;
-      if (name === "size") return target.fontSize;
-      if (name === "font") return target.fontFamily;
+    if (!field.scriptVisible) {
+      if (ctx) reportWarning(ctx, `Property "${group.id}.${field.key}" is internal and not exposed to scripts.`);
+      return undefined;
     }
+    const val = target[field.key];
+    return val !== undefined ? val : field.defaultValue;
   }
 
   return target[name];
@@ -2196,14 +2291,13 @@ export function runtimeSetAttr(target: any, name: string, value: any, ctx?: Ctx)
   if (isEngineProxy(target)) {
     const t = target.__target.transform || target.__target;
     if (target.__engineProxy === "position") {
-      if (name === "x") { t.x = Number(value); return true; }
-      if (name === "y") { t.y = Number(value); return true; }
+      if (name === "x" || name === "y") return setTransformAlias(t, name, value, ctx);
     }
     if (target.__engineProxy === "scale" || target.__engineProxy === "size") {
-      if (["x", "width", "w", "sX", "scale_x"].includes(name)) { t.sX = Number(value); return true; }
-      if (["y", "height", "h", "sY", "scale_y"].includes(name)) { t.sY = Number(value); return true; }
+      if (["x", "width", "w", "sX", "scale_x"].includes(name)) return setTransformAlias(t, "sX", value, ctx);
+      if (["y", "height", "h", "sY", "scale_y"].includes(name)) return setTransformAlias(t, "sY", value, ctx);
     }
-    return setTransformAlias(t, name, value);
+    return setTransformAlias(t, name, value, ctx);
   }
 
   if (isRenderObjectLike(target)) {
@@ -2214,35 +2308,91 @@ export function runtimeSetAttr(target: any, name: string, value: any, ctx?: Ctx)
       sc[axis] = clampScroll(target, axis, Number(value) || 0, ctx);
       return true;
     }
-    if (setTransformAlias(target.transform, name, value)) return true;
-    if (name === "name") { target.name = String(value); return true; }
-    if (name === "color") { target.color = String(value); return true; }
-    if (name === "layer") { target.layer = String(value || "default"); return true; }
+    if (setTransformAlias(target.transform, name, value, ctx)) return true;
+
+    // Convenience singular aliases preserved
     if (name === "tag") { target.tags = [String(value)]; return true; }
-    if (name === "tags") { target.tags = Array.isArray(value) ? value.map(String) : [String(value)]; return true; }
-    if (name === "group" || name === "groups") { target.groups = Array.isArray(value) ? value.map(String) : [String(value)]; return true; }
-    if (name === "props" || name === "data") { target.props = value && typeof value === "object" ? value : {}; return true; }
+    if (name === "group") { target.groups = Array.isArray(value) ? value.map(String) : [String(value)]; return true; }
+
+    // Block internal/editor-only fields (`_*`, `allowAddComponent`)
+    if (isInternalOrBlockedFieldName(name)) {
+      if (ctx) reportWarning(ctx, `Property "${name}" is internal and cannot be modified by script.`);
+      return false;
+    }
+
+    // Object-level schema fields (enforce readOnly, scriptVisible, type validation)
+    const objField = getPropertyField("object", name);
+    if (objField) {
+      const check = validateAndNormalizeFieldValue(objField, value);
+      if (!check.ok) {
+        if (ctx) reportWarning(ctx, check.warning);
+        return false;
+      }
+      if (check.warning && ctx) reportWarning(ctx, check.warning);
+      if (objField.key === "layer") {
+        target.layer = String(check.value || "default");
+      } else if (objField.key === "props") {
+        target.props = check.value && typeof check.value === "object" ? check.value : {};
+      } else {
+        target[objField.key] = check.value;
+      }
+      return true;
+    }
+
+    // Clip fields stored directly on RenderObject
+    const clipField = getPropertyField("clip", name);
+    if (clipField && (target.type === "clip" || target.clipShape !== undefined)) {
+      const check = validateAndNormalizeFieldValue(clipField, value);
+      if (!check.ok) {
+        if (ctx) reportWarning(ctx, check.warning);
+        return false;
+      }
+      if (check.warning && ctx) reportWarning(ctx, check.warning);
+      target[clipField.key] = check.value;
+      return true;
+    }
+
     target[name] = value;
     return true;
   }
 
-  if (isTransformLike(target) && setTransformAlias(target, name, value)) return true;
+  if (isTransformLike(target) && setTransformAlias(target, name, value, ctx)) return true;
+
+  // Schema-driven write untuk komponen & object configuration containers
+  const subGroupMeta = resolveSubObjectGroup(target);
+  if (subGroupMeta) {
+    const group = getPropertyGroup(subGroupMeta.groupId);
+    if (!group || !group.scriptVisible) {
+      if (ctx) reportWarning(ctx, `Property group "${subGroupMeta.groupId}" is internal and cannot be modified by script.`);
+      return false;
+    }
+    if (isInternalOrBlockedFieldName(name)) {
+      if (ctx) reportWarning(ctx, `Property "${group.id}.${name}" is internal and cannot be modified by script.`);
+      return false;
+    }
+    const field = getPropertyField(group.id, name);
+    if (!field) {
+      const hint = findSimilarField(group, name);
+      if (ctx) {
+        reportWarning(ctx, `Unknown property "${name}" on "${group.id}".${hint ? ` Did you mean "${hint}"?` : ""}`);
+      }
+      return false;
+    }
+    const check = validateAndNormalizeFieldValue(field, value);
+    if (!check.ok) {
+      if (ctx) reportWarning(ctx, check.warning);
+      return false;
+    }
+    if (check.warning && ctx) reportWarning(ctx, check.warning);
+    target[field.key] = check.value;
+    applyFieldSideEffects(field, subGroupMeta.owner, target, check.value, makeSchemaCtx(ctx));
+    return true;
+  }
 
   if (typeof target === "object") {
-    if (target.type === "sprite") {
-      if (name === "url" || name === "image" || name === "asset") { target.assetUrl = String(value); return true; }
-    }
-    if (target.type === "rigidbody") {
-      if (name === "body" || name === "body_type" || name === "bodyType") { target.bodyType = String(value); return true; }
-      if (name === "sensor" || name === "sensor_type" || name === "sensorType") { target.sensorType = String(value); return true; }
-    }
-    if (target.type === "collision") {
-      if (name === "kind" || name === "shape" || name === "collision_type" || name === "collisionType") { target.collisionType = String(value); return true; }
-    }
-    if (target.type === "text") {
-      if (name === "value" || name === "content") { target.text = String(value); return true; }
-      if (name === "size") { target.fontSize = Math.max(1, Number(value)); return true; }
-      if (name === "font") { target.fontFamily = String(value); return true; }
+    if (isInternalOrBlockedFieldName(name)) {
+      if (ctx) reportWarning(ctx, `Property "${name}" is internal and cannot be modified by script.`);
+      return false;
     }
     target[name] = value;
     return true;
@@ -2692,24 +2842,37 @@ function evalAst(expr: Expr, ctx: Ctx): any {
       // Note: execCall handles set_var, set_local, velocity_obj, etc.
       // For getters, execCall returns the value via its switch cases.
       const GETTER_FNS = new Set([
+        // Kept operational velocity family
         "velocity_obj", "velocity_obj_by_id", "velocity",
-        "position_obj", "position_obj_by_id", "position",
-        "color_obj", "color_obj_by_id", "color",
-        "text_obj", "text_obj_by_id", "text",
-        "scale_obj", "scale_obj_by_id", "scale",
-        "rotation_obj", "rotation_obj_by_id", "rotation",
-        "opacity_obj", "opacity_obj_by_id", "opacity",
-        "world_obj", "world_obj_by_id",
-        "create_obj", "create",
-        "get_velocity", "get_position", "get_color", "get_text",
-        "get_scale", "get_rotation", "get_opacity", "get_sprite_url",
-        "get_position_x", "get_position_y", "get_velocity_x", "get_velocity_y",
+        // Unified schema API families (14 × 3 = 42 functions)
+        "object", "object_obj", "object_obj_by_id",
+        "transform", "transform_obj", "transform_obj_by_id",
+        "sprite", "sprite_obj", "sprite_obj_by_id",
+        "rigidbody", "rigidbody_obj", "rigidbody_obj_by_id",
+        "collision", "collision_obj", "collision_obj_by_id",
+        "text", "text_obj", "text_obj_by_id",
+        "animation", "animation_obj", "animation_obj_by_id",
+        "wheel", "wheel_obj", "wheel_obj_by_id",
+        "ui_control", "ui_control_obj", "ui_control_obj_by_id",
+        "clip", "clip_obj", "clip_obj_by_id",
+        "grid", "grid_obj", "grid_obj_by_id",
+        "tilemap", "tilemap_obj", "tilemap_obj_by_id",
+        "parallax", "parallax_obj", "parallax_obj_by_id",
+        "scroll", "scroll_obj", "scroll_obj_by_id",
+        // UI value helpers
+        "ui_value", "set_ui_value",
+        // Kept operational / computed / lookup functions
+        "create",
+        "get_velocity", "get_velocity_x", "get_velocity_y",
+        "get_world_x", "get_world_y", "get_world_rotation",
+        "world", "world_obj",
+        "add_component", "remove_component", "has_component",
         "obj_exists", "obj_count", "find_obj", "find_obj_by_id",
         "has_tag", "has_storage", "load_storage", "load_ram",
-        "is_grounded", "collide_with", "is_anim_playing",
+        "is_grounded", "collide_with", "is_anim_playing", "is_text_writing",
         "is_scene_loaded", "get_loading_progress", "get_active_scene",
         "camera_get", "get_locale", "available_locales", "has_translation",
-        "get", "get_property", "has_ads", "play_ad",
+        "get_property", "has_ads", "play_ad", "get_resolution_mode",
       ]);
       if (GETTER_FNS.has(fn)) {
         // Use execCall to handle this — execCall returns the value via its
@@ -2789,19 +2952,7 @@ function evalAst(expr: Expr, ctx: Ctx): any {
           return !!(tw && !tw.done);
         });
       }
-      // Boleh digunakan dalam expression: g.x = get_position_x("player")
-      // atau: print_debug(get_position_x("player"))
-      if (fn === "get_position_x") {
-        const t = findObjectByName(ctx, String(args[0] || ""));
-        return t ? t.transform.x : 0;
-      }
-      if (fn === "get_position_y") {
-        const t = findObjectByName(ctx, String(args[0] || ""));
-        return t ? t.transform.y : 0;
-      }
-      // WORLD coordinates — get_position_x/y return LOCAL (parent-relative).
-      // get_world_x/y/rotation walk the parent chain (same additive model as
-      // the editor), so a child's world position is its real on-screen spot.
+      // WORLD coordinates (computed from parent chain, kept operational).
       if (fn === "get_world_x") {
         const t = findObjectByName(ctx, String(args[0] || ""));
         return t ? getWorldTransform(t, ctx).x : 0;
@@ -2814,114 +2965,17 @@ function evalAst(expr: Expr, ctx: Ctx): any {
         const t = findObjectByName(ctx, String(args[0] || ""));
         return t ? getWorldTransform(t, ctx).rot : 0;
       }
-      if (fn === "get_scroll_x") {
-        const t = findObjectByName(ctx, String(args[0] || ""));
-        return t ? ((t as any).scroll?.x ?? 0) : 0;
-      }
-      if (fn === "get_scroll_y") {
-        const t = findObjectByName(ctx, String(args[0] || ""));
-        return t ? ((t as any).scroll?.y ?? 0) : 0;
-      }
       if (fn === "get_velocity_x") {
         const t = findObjectByName(ctx, String(args[0] || ""));
         if (!t) return 0;
         const v = ctx.velocities.find((vv: any) => vv.id === t.id);
         return v ? v.vx : 0;
       }
-      // COLLISION LAYER/MASK getters (v1.5.9 — pola Godot). Layer = nombor
-      // 1–32 (default 1); mask = bitmask (default 65535 = semua lapisan).
-      if (fn === "get_collision_layer") {
-        const t = findObjectByName(ctx, String(args[0] || "")) || obj;
-        const c = t?.components?.find((cc: any) => cc.type === "collision");
-        return c ? (c.layer ?? 1) : 1;
-      }
-      if (fn === "get_collision_mask") {
-        const t = findObjectByName(ctx, String(args[0] || "")) || obj;
-        const c = t?.components?.find((cc: any) => cc.type === "collision");
-        return c ? (c.mask ?? 65535) : 65535;
-      }
       if (fn === "get_velocity_y") {
         const t = findObjectByName(ctx, String(args[0] || ""));
         if (!t) return 0;
         const v = ctx.velocities.find((vv: any) => vv.id === t.id);
         return v ? v.vy : 0;
-      }
-      if (fn === "get_text") {
-        const t = findObjectByName(ctx, String(args[0] || ""));
-        if (!t) return "";
-        const tc = t.components?.find((c: any) => c.type === "text");
-        return tc?.text ?? "";
-      }
-      if (fn === "get_sprite_url") {
-        const t = findObjectByName(ctx, String(args[0] || ""));
-        if (!t) return "";
-        const sc = t.components?.find((c: any) => c.type === "sprite");
-        return sc?.assetUrl ?? "";
-      }
-      if (fn === "get_color") {
-        const t = findObjectByName(ctx, String(args[0] || ""));
-        if (!t) return "";
-        const sc = t.components?.find((c: any) => c.type === "sprite");
-        return sc?.color ?? "";
-      }
-      if (fn === "get_opacity") {
-        const t = findObjectByName(ctx, String(args[0] || ""));
-        return t ? (t.transform.opacity ?? 1) : 1;
-      }
-      if (fn === "get_rotation") {
-        const t = findObjectByName(ctx, String(args[0] || ""));
-        return t ? t.transform.rot : 0;
-      }
-      if (fn === "get_scale_x") {
-        const t = findObjectByName(ctx, String(args[0] || ""));
-        return t ? t.transform.sX : 0;
-      }
-      if (fn === "get_scale_y") {
-        const t = findObjectByName(ctx, String(args[0] || ""));
-        return t ? t.transform.sY : 0;
-      }
-      if (fn === "get_z") {
-        const t = findObjectByName(ctx, String(args[0] || ""));
-        return t ? (t.transform.z ?? 0) : 0;
-      }
-      if (fn === "get_name") {
-        const tid = String(args[0] || "");
-        const t = findObjectById(ctx, tid) || findObjectByName(ctx, tid);
-        return t ? t.name : "";
-      }
-      if (fn === "get_id") {
-        const t = findObjectByName(ctx, String(args[0] || ""));
-        return t ? t.id : "";
-      }
-      if (fn === "get_text_color") {
-        const t = findObjectByName(ctx, String(args[0] || ""));
-        if (!t) return "";
-        const tc = t.components?.find((c: any) => c.type === "text");
-        return tc?.color ?? "";
-      }
-      if (fn === "get_text_size") {
-        const t = findObjectByName(ctx, String(args[0] || ""));
-        if (!t) return 0;
-        const tc = t.components?.find((c: any) => c.type === "text");
-        return tc?.fontSize ?? 0;
-      }
-      if (fn === "get_text_font") {
-        const t = findObjectByName(ctx, String(args[0] || ""));
-        if (!t) return "";
-        const tc = t.components?.find((c: any) => c.type === "text");
-        return tc?.fontFamily ?? "";
-      }
-      if (fn === "get_text_align") {
-        const t = findObjectByName(ctx, String(args[0] || ""));
-        if (!t) return "";
-        const tc = t.components?.find((c: any) => c.type === "text");
-        return tc?.align ?? "center";
-      }
-      if (fn === "has_component") {
-        const t = findObjectByName(ctx, String(args[0] || ""));
-        if (!t) return false;
-        const compType = String(args[1] || "");
-        return (t.components || []).some((c: any) => c.type === compType);
       }
       // Generic path getter (same as the statement-level get_property) — lets
       // scripts write `g.fx = get_property("Parallax", "parallax.factorX")`.
@@ -2930,34 +2984,14 @@ function evalAst(expr: Expr, ctx: Ctx): any {
         const nameOrPath = String(args[0] || "");
         const propPath = String(args[1] || "");
         const target = findObjectByName(ctx, nameOrPath);
-        if (!target) return null;
-        const parts = propPath.split(".");
-        let current: any = target;
-        for (const p of parts) {
-          if (current === null || current === undefined) return null;
-          current = current[p];
+        if (!target) {
+          if (nameOrPath) reportWarning(ctx, `get_property: object "${nameOrPath}" not found. ${suggestObjectName(ctx, nameOrPath)}`);
+          return null;
         }
-        return current;
+        const value = getPropertyBySchema(target, propPath, makeSchemaCtx(ctx));
+        return value === undefined ? null : value;
       }
       // ====== END DYNAMIC GETTERS ======
-      if (fn === "get_prop") {
-        const propName = String(args[0] || "");
-        const targetName = String(args[1] || "");
-        const target = targetName
-          ? findObjectByName(ctx, targetName)
-          : findObjectById(ctx, ctx.objId || "");
-        if (!target) return undefined;
-        if (propName === "x") return target.transform.x;
-        if (propName === "y") return target.transform.y;
-        if (propName === "sX" || propName === "width") return target.transform.sX;
-        if (propName === "sY" || propName === "height") return target.transform.sY;
-        if (propName === "rot") return target.transform.rot;
-        if (propName === "z") return target.transform.z || 0;
-        if (propName === "opacity") return target.transform.opacity ?? 1;
-        if (propName === "name") return target.name;
-        if (propName === "id") return target.id;
-        return undefined;
-      }
       if (fn === "find_obj") {
         const targetName = String(args[0] || "");
         return findObjectByName(ctx, targetName)?.id || null;
@@ -3971,6 +4005,258 @@ function evalCallArgument(callName: string, index: number, arg: Expr, ctx: Ctx):
   return evalAst(arg, ctx);
 }
 
+const UNIFIED_SCHEMA_FAMILIES: Array<{ prefix: string; groupId: string }> = [
+  { prefix: "object", groupId: "object" },
+  { prefix: "transform", groupId: "transform" },
+  { prefix: "sprite", groupId: "sprite" },
+  { prefix: "rigidbody", groupId: "rigidbody" },
+  { prefix: "collision", groupId: "collision" },
+  { prefix: "text", groupId: "text" },
+  { prefix: "animation", groupId: "animation" },
+  { prefix: "wheel", groupId: "wheel" },
+  { prefix: "ui_control", groupId: "uiControl" },
+  { prefix: "clip", groupId: "clip" },
+  { prefix: "grid", groupId: "grid" },
+  { prefix: "tilemap", groupId: "tilemap" },
+  { prefix: "parallax", groupId: "parallax" },
+  { prefix: "scroll", groupId: "scroll" },
+];
+
+type UnifiedVariant = "self" | "obj" | "obj_by_id";
+
+const UNIFIED_SCHEMA_FN_LOOKUP = new Map<string, { groupId: string; variant: UnifiedVariant }>();
+for (const { prefix, groupId } of UNIFIED_SCHEMA_FAMILIES) {
+  UNIFIED_SCHEMA_FN_LOOKUP.set(prefix, { groupId, variant: "self" });
+  UNIFIED_SCHEMA_FN_LOOKUP.set(`${prefix}_obj`, { groupId, variant: "obj" });
+  UNIFIED_SCHEMA_FN_LOOKUP.set(`${prefix}_obj_by_id`, { groupId, variant: "obj_by_id" });
+}
+
+function resolveSpriteAssetUrl(ctx: Ctx, fnName: string, raw: string): string | null {
+  const s = raw.trim();
+  if (!s) return "";
+  if (/^(data:|https?:\/\/|blob:|\/)/i.test(s)) return s;
+  const lower = s.toLowerCase();
+  const stripExt = (n: string) => n.replace(/\.[^/.]+$/, "").toLowerCase();
+  const assets = ctx.assets || [];
+  const exact = assets.find((a: any) =>
+    String(a.name || "").toLowerCase() === lower || String(a.id || "").toLowerCase() === lower,
+  );
+  if (exact?.url) return String(exact.url);
+  const noExt = assets.find((a: any) => stripExt(String(a.name || "")) === stripExt(lower));
+  if (noExt?.url) return String(noExt.url);
+  reportWarning(ctx, `${fnName}: image asset "${s}" not found in Resources.`);
+  return null;
+}
+
+function ensureComponentForUnifiedSetter(target: any, groupId: string): void {
+  if (!target || typeof target !== "object") return;
+  if (!Array.isArray(target.components)) target.components = [];
+  if (groupId === "rigidbody") {
+    if (!target.components.some((c: any) => c.type === "rigidbody")) {
+      target.components.push(createComponent("rigidbody"));
+      target.components = maybeAddCollisionForRigidbody(
+        target.components,
+        Number(target.transform?.sX ?? 50),
+        Number(target.transform?.sY ?? 50),
+      );
+    }
+  } else if (groupId === "collision") {
+    if (!target.components.some((c: any) => c.type === "collision")) {
+      const comp = createComponent("collision") as any;
+      comp.width = Number(target.transform?.sX ?? 50);
+      comp.height = Number(target.transform?.sY ?? 50);
+      target.components.push(comp);
+    }
+  } else if (groupId === "text") {
+    if (!target.components.some((c: any) => c.type === "text")) {
+      target.components.push(createComponent("text"));
+    }
+  }
+}
+
+function resolveLifecycleTarget(ctx: Ctx, rawTarget: any): any | null {
+  const key = String(rawTarget ?? "").trim();
+  if (!key) return null;
+  // Support name, path, relative refs ("self", "parent", "grandparent", "parent.parent"), and exact ID.
+  return findObjectByName(ctx, key) || findObjectById(ctx, key) || null;
+}
+
+function execUnifiedSchemaCall(
+  groupId: string,
+  variant: UnifiedVariant,
+  fnName: string,
+  args: any[],
+  kwargs: Record<string, any>,
+  ctx: Ctx,
+  selfObj: any,
+): any {
+  const hasKwargs = Object.keys(kwargs).length > 0;
+  let targets: any[] = [];
+  let valueArgs: any[] = [];
+
+  if (variant === "self") {
+    targets = selfObj ? [selfObj] : [];
+    valueArgs = args;
+  } else if (variant === "obj") {
+    const arg0 = args[0];
+    const names: string[] = Array.isArray(arg0) ? arg0.map(String) : [String(arg0 ?? "")];
+    const matched: any[] = [];
+    for (const rawName of names) {
+      const trimmed = rawName.trim();
+      if (!trimmed && selfObj) {
+        matched.push(selfObj);
+      } else {
+        matched.push(...findObjectByNameAll(ctx, trimmed));
+      }
+    }
+    targets = matched;
+    valueArgs = args.slice(1);
+    if (targets.length === 0) {
+      const firstName = Array.isArray(arg0) ? String(arg0[0] ?? "") : String(arg0 ?? "");
+      if (valueArgs.length === 0 && !hasKwargs) return null;
+      reportWarning(ctx, `${fnName}: object "${firstName}" not found. ${suggestObjectName(ctx, firstName)}`);
+      return;
+    }
+  } else {
+    const id = String(args[0] ?? "").trim();
+    const found = id ? findObjectById(ctx, id) : null;
+    targets = found ? [found] : [];
+    valueArgs = args.slice(1);
+    if (targets.length === 0) {
+      if (valueArgs.length === 0 && !hasKwargs) return null;
+      reportWarning(ctx, `${fnName}: object id "${id}" not found.`);
+      return;
+    }
+  }
+
+  // GET mode: no value positional args & no kwargs → public snapshot dictionary
+  if (valueArgs.length === 0 && !hasKwargs) {
+    if (targets.length === 0) return null;
+    return readGroupSnapshot(targets[0], groupId);
+  }
+
+  const effectiveKwargs: Record<string, any> = { ...kwargs };
+  let animShortcutId: string | undefined;
+
+  // Family-specific positional shorthands (delegate validation to registry)
+  if (groupId === "text" && valueArgs.length >= 1 && effectiveKwargs.text === undefined && effectiveKwargs.value === undefined && effectiveKwargs.content === undefined) {
+    effectiveKwargs.text = String(valueArgs[0] ?? "");
+  } else if (groupId === "transform") {
+    if (effectiveKwargs.scale !== undefined) {
+      const sc = effectiveKwargs.scale;
+      if (
+        effectiveKwargs.sX === undefined &&
+        effectiveKwargs.sx === undefined &&
+        effectiveKwargs.scale_x === undefined &&
+        effectiveKwargs.width === undefined &&
+        effectiveKwargs.w === undefined
+      ) {
+        effectiveKwargs.sX = sc;
+      }
+      if (
+        effectiveKwargs.sY === undefined &&
+        effectiveKwargs.sy === undefined &&
+        effectiveKwargs.scale_y === undefined &&
+        effectiveKwargs.height === undefined &&
+        effectiveKwargs.h === undefined
+      ) {
+        effectiveKwargs.sY = sc;
+      }
+      delete effectiveKwargs.scale;
+    }
+    if (valueArgs.length >= 1 && typeof valueArgs[0] === "number") {
+      if (effectiveKwargs.x === undefined) effectiveKwargs.x = Number(valueArgs[0]);
+      if (effectiveKwargs.y === undefined && valueArgs.length >= 2 && typeof valueArgs[1] === "number") effectiveKwargs.y = Number(valueArgs[1]);
+      if (effectiveKwargs.rot === undefined && valueArgs.length >= 3 && typeof valueArgs[2] === "number") effectiveKwargs.rot = Number(valueArgs[2]);
+      if (valueArgs.length >= 4 && typeof valueArgs[3] === "number") {
+        if (typeof valueArgs[4] === "number") {
+          if (effectiveKwargs.sX === undefined) effectiveKwargs.sX = Number(valueArgs[3]);
+          if (effectiveKwargs.sY === undefined) effectiveKwargs.sY = Number(valueArgs[4]);
+        } else {
+          if (effectiveKwargs.sX === undefined) effectiveKwargs.sX = Number(valueArgs[3]);
+          if (effectiveKwargs.sY === undefined) effectiveKwargs.sY = Number(valueArgs[3]);
+        }
+      }
+    }
+  } else if (groupId === "sprite") {
+    if (effectiveKwargs.anim !== undefined) {
+      animShortcutId = String(effectiveKwargs.anim);
+      delete effectiveKwargs.anim;
+    }
+    const imgKey = ["assetUrl", "asset_url", "image", "asset", "url"].find((k) => effectiveKwargs[k] !== undefined);
+    let rawImage: string | undefined;
+    if (imgKey) {
+      rawImage = String(effectiveKwargs[imgKey]);
+      delete effectiveKwargs[imgKey];
+    } else if (valueArgs.length >= 1 && valueArgs[0] !== undefined) {
+      rawImage = String(valueArgs[0]);
+    }
+    if (rawImage !== undefined) {
+      const resolved = resolveSpriteAssetUrl(ctx, fnName, rawImage);
+      if (resolved !== null) {
+        effectiveKwargs.assetUrl = resolved;
+      }
+    }
+  } else if (groupId === "collision" && valueArgs.length >= 1 && typeof valueArgs[0] === "string") {
+    if (effectiveKwargs.collisionType === undefined && effectiveKwargs.collision_type === undefined && effectiveKwargs.shape === undefined && effectiveKwargs.kind === undefined) {
+      effectiveKwargs.collisionType = valueArgs[0];
+    }
+  } else if (groupId === "scroll" && valueArgs.length >= 1 && typeof valueArgs[0] === "number") {
+    if (effectiveKwargs.x === undefined) effectiveKwargs.x = Number(valueArgs[0]);
+    if (effectiveKwargs.y === undefined && valueArgs.length >= 2 && typeof valueArgs[1] === "number") effectiveKwargs.y = Number(valueArgs[1]);
+  }
+
+  const schemaCtx = makeSchemaCtx(ctx);
+  for (const target of targets) {
+    ensureComponentForUnifiedSetter(target, groupId);
+    if (groupId === "sprite" && animShortcutId !== undefined) {
+      const spriteComp = target.components?.find((c: any) => c.type === "sprite");
+      const animComp = target.components?.find((c: any) => c.type === "animation" && c.id === animShortcutId);
+      if (spriteComp && animComp && animComp.frames?.length > 0) {
+        spriteComp.assetUrl = animComp.frames[0];
+        spriteComp.frameRect = null;
+      }
+    }
+    if (Object.keys(effectiveKwargs).length > 0) {
+      const hasWheelComp = groupId === "wheel" && !!target.components?.some((c: any) => c.type === "wheel");
+      if (groupId === "wheel" && !hasWheelComp && hasWheelJoint(target.id)) {
+        const readWheelNum = (canonical: string): number | undefined => {
+          const def = getPropertyField("wheel", canonical);
+          if (!def) return undefined;
+          const keys = [def.key, ...(def.aliases || [])];
+          const hit = keys.find((k) => effectiveKwargs[k] !== undefined);
+          if (!hit) return undefined;
+          const check = validateAndNormalizeFieldValue(def, effectiveKwargs[hit]);
+          if (!check.ok) {
+            reportWarning(ctx, check.warning);
+            return undefined;
+          }
+          if (check.warning) reportWarning(ctx, check.warning);
+          return Number(check.value);
+        };
+        const minY = readWheelNum("travelMin");
+        const maxY = readWheelNum("travelMax");
+        const minX = readWheelNum("travelMinX");
+        const maxX = readWheelNum("travelMaxX");
+        if (minY !== undefined || maxY !== undefined || minX !== undefined || maxX !== undefined) {
+          setWheelJointLimits(target.id, minY, maxY, minX, maxX);
+        }
+      } else {
+        applyGroupKwargs(target, groupId, effectiveKwargs, schemaCtx);
+      }
+    }
+    if (groupId === "scroll" && target.scroll) {
+      if (effectiveKwargs.x !== undefined && Number.isFinite(Number(target.scroll.x))) {
+        target.scroll.x = clampScroll(target, "x", Number(target.scroll.x), ctx);
+      }
+      if (effectiveKwargs.y !== undefined && Number.isFinite(Number(target.scroll.y))) {
+        target.scroll.y = clampScroll(target, "y", Number(target.scroll.y), ctx);
+      }
+    }
+  }
+  return;
+}
+
 function execCall(call: Extract<Expr, { kind: "call" }>, ctx: Ctx, preEvalArgs?: any[], preEvalKwargs?: Record<string, any>): any {
   const name = call.name;
   // Support pre-evaluated args (from bytecode VM) — skip AST evaluation.
@@ -4030,6 +4316,62 @@ function execCall(call: Extract<Expr, { kind: "call" }>, ctx: Ctx, preEvalArgs?:
     return evalAst(call, ctx);
   }
 
+  // Unified schema-driven public API families (14 × 3 = 42 functions)
+  const unifiedEntry = UNIFIED_SCHEMA_FN_LOOKUP.get(name);
+  if (unifiedEntry) {
+    return execUnifiedSchemaCall(unifiedEntry.groupId, unifiedEntry.variant, name, args, kwargs, ctx, obj);
+  }
+
+  // UI control value helpers
+  if (name === "ui_value") {
+    const targetName = args[0] !== undefined ? String(args[0] || "").trim() : "";
+    const target = targetName ? findObjectByName(ctx, targetName) : obj;
+    if (!target) {
+      if (targetName) reportWarning(ctx, `ui_value: object "${targetName}" not found. ${suggestObjectName(ctx, targetName)}`);
+      return null;
+    }
+    if (!target.uiControl) {
+      reportWarning(ctx, `ui_value: object "${target.name || target.id}" has no uiControl config.`);
+      return null;
+    }
+    return target.uiControl.value ?? null;
+  }
+  if (name === "set_ui_value") {
+    let targets: any[] = [];
+    let val: any;
+    if (args.length >= 2) {
+      const targetName = String(args[0] || "").trim();
+      targets = findObjectByNameAll(ctx, targetName);
+      val = args[1];
+      if (targets.length === 0) {
+        reportWarning(ctx, `set_ui_value: object "${targetName}" not found. ${suggestObjectName(ctx, targetName)}`);
+        return false;
+      }
+    } else {
+      targets = obj ? [obj] : [];
+      val = args[0];
+    }
+    const valField = getPropertyField("uiControl", "value");
+    let updated = false;
+    for (const target of targets) {
+      if (!target.uiControl) {
+        reportWarning(ctx, `set_ui_value: object "${target.name || target.id}" has no uiControl config.`);
+        continue;
+      }
+      if (valField) {
+        const check = validateAndNormalizeFieldValue(valField, val);
+        if (!check.ok) {
+          reportWarning(ctx, check.warning);
+          continue;
+        }
+        if (check.warning) reportWarning(ctx, check.warning);
+        target.uiControl.value = check.value;
+        updated = true;
+      }
+    }
+    return updated;
+  }
+
   switch (name) {
     case "get_resolution_mode": {
       return ctx.globals.resolution_mode === "portrait" ? "portrait" : "landscape";
@@ -4074,107 +4416,6 @@ function execCall(call: Extract<Expr, { kind: "call" }>, ctx: Ctx, preEvalArgs?:
     // Argumen kedua (optional) = type/string (untuk component, set type).
     // Kwargs selepas itu = properties lain yang nak di-set.
     // ============================================================
-    case "set": {
-      if (args.length === 0) return;
-      const target = args[0];
-      if (target == null || typeof target !== "object") return;
-
-      // Kalau ada argumen kedua (string), treat sebagai "type" atau "collisionType"
-      if (args.length >= 2 && typeof args[1] === "string") {
-        const typeVal = args[1];
-        if ("type" in target && "collisionType" in target) {
-          // Collision component
-          target.collisionType = typeVal;
-        } else if ("bodyType" in target) {
-          // Rigidbody
-          target.bodyType = typeVal;
-        }
-      }
-
-      // Apply semua kwargs
-      for (const key in kwargs) {
-        if (key === "type" || key === "collisionType") {
-          if ("collisionType" in target) target.collisionType = kwargs[key];
-        } else {
-          target[key] = kwargs[key];
-        }
-      }
-      return;
-    }
-    // ============================================================
-    // get() — Dynamic property getter (Roblox/Lua style).
-    //
-    // Cara guna:
-    //   p = node.enemy.collision
-    //   w = get(p, "width")            # dapatkan width
-    //   x = get(node.enemy.transform, "x")
-    // ============================================================
-    case "get": {
-      if (args.length === 0) return undefined;
-      const target = args[0];
-      if (target == null) return undefined;
-      if (args.length < 2) return target;
-      const key = String(args[1]);
-      return target[key];
-    }
-    // ============================================================
-    // DYNAMIC PROPERTY SETTERS — support dot notation, deep nesting.
-    // User boleh set properties mana-mana object/component guna kod.
-    // TIDAK akan rosak velocity/rigidbody — hanya modify object properties.
-    // ============================================================
-
-    // set_gravity("Node.player", 2) — set gravity pada rigidbody mana-mana object
-    case "set_gravity": {
-      const nameOrPath = String(args[0] || "");
-      const gravity = Number(args[1]);
-      const targets = findObjectByNameAll(ctx, nameOrPath);
-      for (const target of targets) {
-        let rb = target.components?.find((c: any) => c.type === "rigidbody");
-        if (rb) {
-          rb.gravity = gravity;
-        }
-      }
-      return;
-    }
-
-    // === RIGIDBODY PHYSICS API ===
-    // set_rigidbody — configure mass, freeze rotation, restitution.
-    //   set_rigidbody("player", mass=2, freezeRotation=False, restitution=0.5)
-    case "set_rigidbody": {
-      // set_rigidbody("player", mass=1, restitution=0.5, freezeRotation=True)
-      // set_rigidbody(mass=1)         → SET on SELF (NEW)
-      const nameOrPath = String(args[0] || "");
-      // If first positional arg is missing OR doesn't match any object, default to self.
-      const hasNamedTarget = nameOrPath !== "" && findObjectByNameAll(ctx, nameOrPath).length > 0;
-      const targets = hasNamedTarget
-        ? findObjectByNameAll(ctx, nameOrPath)
-        : (obj ? [obj] : []);
-      for (const target of targets) {
-        let rb = target.components?.find((c: any) => c.type === "rigidbody");
-        if (!rb) {
-          // Auto-create rigidbody if missing.
-          rb = {
-            id: `rb_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
-            type: "rigidbody",
-            gravity: 1,
-            bodyType: "dynamic",
-            sensorType: "solid",
-          };
-          target.components = [...(target.components || []), rb];
-        }
-        if (kwargs.mass             !== undefined) rb.mass             = Number(kwargs.mass);
-        if (kwargs.restitution      !== undefined) rb.restitution      = Number(kwargs.restitution);
-        if (kwargs.freezeRotation   !== undefined) rb.freezeRotation   = Boolean(kwargs.freezeRotation);
-      }
-      return;
-    }
-
-    // apply_torque — apply rotational force to a rigidbody.
-    //   apply_torque("player", 100)  → spin clockwise (positive torque)
-    //   apply_torque("player", -100) → spin counter-clockwise
-    //   apply_torque(100)            → apply to SELF (NEW)
-    // Computed as: Δvrot = torque / inertia × dt
-    // Inertia is auto-computed from mass + collision shape.
     case "apply_torque": {
       // Detect self-mode: when only ONE numeric arg is given, OR when first arg is missing.
       let nameOrPath: string;
@@ -4350,178 +4591,18 @@ function execCall(call: Extract<Expr, { kind: "call" }>, ctx: Ctx, preEvalArgs?:
     // set_wheel_motor).
     //   set_wheel_limits(min=-4, max=12)              → SELF (skrip pada tayar)
     //   set_wheel_limits("tire_front", min=-4, max=12)
-    case "set_wheel_limits": {
-      let wheelTarget: any = obj;
-      const a0 = args[0];
-      if (typeof a0 === "string" && a0.trim()) {
-        const found = findObjectByNameAll(ctx, a0.trim());
-        if (found.length > 0) wheelTarget = found[0];
-      }
-      const minV = kwargs.min !== undefined ? Number(kwargs.min) : (typeof args[1] === "number" ? args[1] : undefined);
-      const maxV = kwargs.max !== undefined ? Number(kwargs.max) : (typeof args[2] === "number" ? args[2] : undefined);
-      // v1.5.11: min_x / max_x = had paksi X (bila Move X ON).
-      const minXV = kwargs.min_x !== undefined ? Number(kwargs.min_x) : undefined;
-      const maxXV = kwargs.max_x !== undefined ? Number(kwargs.max_x) : undefined;
-      if (!wheelTarget || !setWheelJointLimits(wheelTarget.id, minV, maxV, minXV, maxXV)) {
-        reportWarning(ctx, `set_wheel_limits: no wheel_joint on "${wheelTarget?.name || "object"}" — call wheel_joint("wheel_name", "car_name") first`);
-      }
-      return;
-    }
-
-    // set_stretch("Node.player.sprite", true) — toggle stretch image
-    // Path format: "object_name" atau "object.component" atau "object.object.component"
-    // set_stretch(true)                 → SET on SELF (NEW)
-    case "set_stretch": {
-      let nameOrPath: string;
-      let stretch: boolean;
-      if (args.length >= 1 && typeof args[0] === "boolean") {
-        // set_stretch(true) → self
-        nameOrPath = "";
-        stretch = Boolean(args[0]);
-      } else {
-        nameOrPath = String(args[0] || "");
-        stretch = Boolean(args[1]);
-      }
-      const hasNamedTarget = nameOrPath !== "" && findObjectByNameAll(ctx, nameOrPath).length > 0;
-      const targets = hasNamedTarget
-        ? findObjectByNameAll(ctx, nameOrPath)
-        : (obj ? [obj] : []);
-      for (const target of targets) {
-        const sprite = target.components?.find((c: any) => c.type === "sprite");
-        if (sprite) sprite.stretch = stretch;
-      }
-      return;
-    }
-
-    // set_collision("Node.player", "box", width=50, height=50)
-    // set_collision("box", width=50, height=50)   → SET on SELF (NEW)
-    // set_collision(width=50, height=50)          → SET on SELF with default type "box" (NEW)
-    case "set_collision": {
-      const knownCollTypes = new Set(["box", "circle", "polygon", "rect", "square"]);
-      let nameOrPath: string;
-      let collType: string;
-      // Disambiguate: if first arg is a known collision type AND no object
-      // with that name exists, treat as self-set with that type.
-      const arg0Str = String(args[0] || "");
-      if (arg0Str && knownCollTypes.has(arg0Str.toLowerCase()) &&
-          findObjectByNameAll(ctx, arg0Str).length === 0) {
-        // set_collision("box", width=50) → self with type "box"
-        nameOrPath = "";
-        collType = arg0Str;
-      } else {
-        nameOrPath = arg0Str;
-        collType = String(args[1] || "box");
-      }
-      const width = kwargs.width !== undefined ? Number(kwargs.width) : undefined;
-      const height = kwargs.height !== undefined ? Number(kwargs.height) : undefined;
-      const offsetX = kwargs.offsetX !== undefined ? Number(kwargs.offsetX) : undefined;
-      const offsetY = kwargs.offsetY !== undefined ? Number(kwargs.offsetY) : undefined;
-      const hasNamedTarget = nameOrPath !== "" && findObjectByNameAll(ctx, nameOrPath).length > 0;
-      const targets = hasNamedTarget
-        ? findObjectByNameAll(ctx, nameOrPath)
-        : (obj ? [obj] : []);
-      for (const target of targets) {
-        let coll = target.components?.find((c: any) => c.type === "collision");
-        if (!coll) {
-          // Auto-create collision component kalau tak wujud
-          coll = {
-            type: "collision",
-            id: `coll_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
-            collisionType: collType,
-            offsetX: 0,
-            offsetY: 0,
-            width: width || Math.abs(target.transform?.sX || 50),
-            height: height || Math.abs(target.transform?.sY || 50),
-            points: [],
-          };
-          target.components = [...(target.components || []), coll];
-        } else {
-          if (collType) coll.collisionType = collType;
-          if (width !== undefined) coll.width = width;
-          if (height !== undefined) coll.height = height;
-          if (offsetX !== undefined) coll.offsetX = offsetX;
-          if (offsetY !== undefined) coll.offsetY = offsetY;
-        }
-      }
-      return;
-    }
-
-    // set_collision_layer("Node.player", layer=1, mask=3) — COLLISION
-    // LAYER/MASK runtime (v1.5.9, pola Godot). layer = nombor lapisan 1–32
-    // objek BERADA; mask = bitmask lapisan yang DILANGGAR (3 = layer 1+2,
-    // 65535 = semua). Berkesan untuk box / circle / polygon. Boleh juga
-    // set satu sahaja: set_collision_layer("player", layer=2).
-    //   set_collision_layer(layer=2, mask=65535)  → SELF
-    case "set_collision_layer": {
-      let nameOrPath: string = "";
-      const a0 = args[0];
-      if (typeof a0 === "string" && a0.trim()) nameOrPath = a0.trim();
-      const layerV = kwargs.layer !== undefined ? Number(kwargs.layer) : undefined;
-      const maskV = kwargs.mask !== undefined ? Number(kwargs.mask) : undefined;
-      if (layerV === undefined && maskV === undefined) {
-        reportWarning(ctx, "set_collision_layer: nothing to set — use layer= and/or mask= (e.g. set_collision_layer(\"player\", layer=1, mask=3))");
-        return;
-      }
-      if (layerV !== undefined && (layerV < 1 || layerV > 32 || Math.round(layerV) !== layerV)) {
-        reportWarning(ctx, `set_collision_layer: layer must be a whole number 1-32 (got ${layerV})`);
-        return;
-      }
-      if (maskV !== undefined && (maskV < 0 || maskV > 65535)) {
-        reportWarning(ctx, `set_collision_layer: mask must be 0-65535 (sum of 2^(layer-1); got ${maskV})`);
-        return;
-      }
-      const hasNamedTarget = nameOrPath !== "" && findObjectByNameAll(ctx, nameOrPath).length > 0;
-      const targets = hasNamedTarget
-        ? findObjectByNameAll(ctx, nameOrPath)
-        : (obj ? [obj] : []);
-      if (targets.length === 0) {
-        reportError(ctx, `set_collision_layer: object not found — use set_collision_layer("object_name", layer=1, mask=3)`);
-        return;
-      }
-      for (const target of targets) {
-        let coll = target.components?.find((c: any) => c.type === "collision");
-        if (!coll) {
-          // Auto-create collision component (pattern set_collision) supaya
-          // objek tanpa collider pun boleh diberi layer sebelum langgar.
-          coll = {
-            type: "collision",
-            id: `coll_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
-            collisionType: "box",
-            offsetX: 0,
-            offsetY: 0,
-            width: Math.abs(target.transform?.sX || 50),
-            height: Math.abs(target.transform?.sY || 50),
-            points: [],
-          };
-          target.components = [...(target.components || []), coll];
-        }
-        if (layerV !== undefined) coll.layer = Math.round(layerV);
-        if (maskV !== undefined) coll.mask = Math.round(maskV);
-      }
-      return;
-    }
-
-    // set_property("Node.player", "transform.x", 100)
-    // — set property mana-mana object menggunakan dot path.
-    // Contoh: set_property("player", "transform.x", 100)
-    //         set_property("player", "components.0.color", "#ff0000")
-    //         set_property("player.sprite", "stretch", true)
     case "set_property": {
       const nameOrPath = String(args[0] || "");
       const propPath = String(args[1] || "");
       const value = args[2];
       const targets = findObjectByNameAll(ctx, nameOrPath);
+      if (targets.length === 0) {
+        if (nameOrPath) reportWarning(ctx, `set_property: object "${nameOrPath}" not found. ${suggestObjectName(ctx, nameOrPath)}`);
+        return;
+      }
+      const schemaCtx = makeSchemaCtx(ctx);
       for (const target of targets) {
-        // Traverse propPath: "transform.x" → target.transform.x = value
-        const parts = propPath.split(".");
-        let current: any = target;
-        for (let i = 0; i < parts.length - 1; i++) {
-          if (current[parts[i]] === undefined) current[parts[i]] = {};
-          current = current[parts[i]];
-        }
-        if (parts.length > 0) {
-          current[parts[parts.length - 1]] = value;
-        }
+        setPropertyBySchema(target, propPath, value, schemaCtx);
       }
       return;
     }
@@ -4532,91 +4613,32 @@ function execCall(call: Extract<Expr, { kind: "call" }>, ctx: Ctx, preEvalArgs?:
       const nameOrPath = String(args[0] || "");
       const propPath = String(args[1] || "");
       const target = findObjectByName(ctx, nameOrPath);
-      if (!target) return null;
-      const parts = propPath.split(".");
-      let current: any = target;
-      for (const p of parts) {
-        if (current === null || current === undefined) return null;
-        current = current[p];
+      if (!target) {
+        if (nameOrPath) reportWarning(ctx, `get_property: object "${nameOrPath}" not found. ${suggestObjectName(ctx, nameOrPath)}`);
+        return null;
       }
-      return current;
+      const value = getPropertyBySchema(target, propPath, makeSchemaCtx(ctx));
+      return value === undefined ? null : value;
     }
 
-    case "set_text": {
-      if (!obj) return;
-      const textComp = obj.components?.find((c: any) => c.type === "text");
-      if (textComp) {
-        textComp.text = String(args[0]);
-        // A direct runtime write intentionally overrides an inspector i18 key.
-        delete textComp.translationKey;
-      }
-      return;
-    }
-    case "set_text_obj": {
-      // Set text on OTHER object(s) by name. SEMUA objek nama sama akan kena.
-      const arg0 = args[0];
-      const names: string[] = Array.isArray(arg0) ? arg0.map(String) : [String(arg0 || "")];
-      const textVal = String(args[1] ?? "");
-      for (const targetName of names) {
-        const targets = findObjectByNameAll(ctx, targetName);
-        for (const target of targets) {
-          const textComp = target.components?.find((c: any) => c.type === "text");
-          if (textComp) {
-            textComp.text = textVal;
-            delete textComp.translationKey;
-          }
-        }
-      }
-      return;
-    }
-    case "set_text_obj_by_id": {
-      // Set text on OTHER object(s) by ID. ID unik.
-      const arg0 = args[0];
-      const ids: string[] = Array.isArray(arg0) ? arg0.map(String) : [String(arg0 || "")];
-      const textVal = String(args[1] ?? "");
-      for (const targetId of ids) {
-        const target = findObjectById(ctx, targetId);
-        if (!target) continue;
-        const textComp = target.components?.find((c: any) => c.type === "text");
-        if (textComp) {
-          textComp.text = textVal;
-          delete textComp.translationKey;
-        }
-      }
-      return;
-    }
-    case "text_write":
-    case "typewriter":
-    case "typewriter_obj": {
+    case "text_write": {
       // Enhanced Godot/TMPro-style typewriter (v2.0.0):
       //   text_write("Hello [wave]World[/wave]!", cps=35, effect="fade_char", sound="blip")
       //   text_write("Dialog", "Hello!", cps=35, effect="pop", pause_punct=True)
-      //   typewriter("Hello", 2.0, type="char"|"fade_char"|"pop"|"word"|"line"|"scramble"|"glitch"|"reverse"|"fade"|"erase")
-      //   typewriter_obj("Dialog", "Hello", 2.0, ...)
+      //   text_write("Hello", 2.0, type="char"|"fade_char"|"pop"|"word"|"line"|"scramble"|"glitch"|"reverse"|"fade"|"erase")
       let targets: any[] = [];
       let fullText = "";
       let durationArg: number | undefined = undefined;
 
       let explicitTargetName = "";
-      if (name === "typewriter_obj") {
-        explicitTargetName = String(args[0] || "").trim();
+      // Two-string form: text_write("Dialog", "Hello...") targets that named object.
+      // Single-string form: text_write("Hello...") types on SELF (ideal when
+      // the script is attached directly to a child Text object).
+      if (args.length >= 2 && typeof args[0] === "string" && typeof args[1] === "string") {
+        explicitTargetName = args[0].trim();
         targets = explicitTargetName ? findObjectByNameAll(ctx, explicitTargetName) : [];
-        fullText = String(args[1] ?? "");
+        fullText = args[1];
         if (args[2] !== undefined) durationArg = Number(args[2]);
-      } else if (name === "text_write") {
-        // Two-string form: text_write("Dialog", "Hello...") targets that named object.
-        // Single-string form: text_write("Hello...") types on SELF (ideal when
-        // the script is attached directly to a child Text object).
-        if (args.length >= 2 && typeof args[0] === "string" && typeof args[1] === "string") {
-          explicitTargetName = args[0].trim();
-          targets = explicitTargetName ? findObjectByNameAll(ctx, explicitTargetName) : [];
-          fullText = args[1];
-          if (args[2] !== undefined) durationArg = Number(args[2]);
-        } else {
-          targets = obj ? [obj] : [];
-          fullText = String(args[0] ?? "");
-          if (args[1] !== undefined) durationArg = Number(args[1]);
-        }
       } else {
         targets = obj ? [obj] : [];
         fullText = String(args[0] ?? "");
@@ -4715,176 +4737,7 @@ function execCall(call: Extract<Expr, { kind: "call" }>, ctx: Ctx, preEvalArgs?:
       }
       return;
     }
-    case "set_text_visible": {
-      // Godot-style visible_characters / visible_ratio control:
-      //   set_text_visible(chars=10)              → self
-      //   set_text_visible(ratio=0.5)             → self
-      //   set_text_visible("Dialog", chars=10)    → target object
-      //   set_text_visible("Dialog", ratio=0.5)   → target object
-      //   set_text_visible(-1)                    → show all on self
-      let targets: any[] = [];
-      let charsArg: number | undefined = kwargs.chars !== undefined ? Number(kwargs.chars) : undefined;
-      let ratioArg: number | undefined = kwargs.ratio !== undefined ? Number(kwargs.ratio) : undefined;
-      if (typeof args[0] === "string") {
-        targets = findObjectByNameAll(ctx, args[0].trim());
-        if (args[1] !== undefined && charsArg === undefined && ratioArg === undefined) charsArg = Number(args[1]);
-      } else {
-        targets = obj ? [obj] : [];
-        if (args[0] !== undefined && charsArg === undefined && ratioArg === undefined) charsArg = Number(args[0]);
-      }
-      for (const target of targets) {
-        const textComp = target.components?.find((c: any) => c.type === "text");
-        if (!textComp) continue;
-        textComp._twDisplayOverride = undefined;
-        textComp._twVisibleStart = 0;
-        if (ratioArg !== undefined && Number.isFinite(ratioArg)) {
-          const total = parseRichText(String(textComp.text ?? ""), textComp.bbcode !== false).chars.length;
-          const clamped = Math.max(0, Math.min(1, ratioArg));
-          textComp.visibleChars = clamped >= 1 ? -1 : Math.round(total * clamped);
-        } else if (charsArg !== undefined && Number.isFinite(charsArg)) {
-          textComp.visibleChars = charsArg < 0 ? -1 : Math.floor(charsArg);
-        }
-      }
-      return;
-    }
-    case "set_text_align": {
-      // Set text alignment on SELF: "left", "center", "right"
-      if (!obj) return;
-      const textComp = obj.components?.find((c: any) => c.type === "text");
-      if (textComp) textComp.align = String(args[0] || "center");
-      return;
-    }
-    case "set_text_align_obj": {
-      // Set text alignment on OTHER object(s) by name.
-      const targetName = String(args[0] || "");
-      const alignVal = String(args[1] || "center");
-      const targets = findObjectByNameAll(ctx, targetName);
-      for (const target of targets) {
-        const textComp = target.components?.find((c: any) => c.type === "text");
-        if (textComp) textComp.align = alignVal;
-      }
-      return;
-    }
-    case "set_text_color": {
-      // Set text color on SELF.
-      if (!obj) return;
-      const textComp = obj.components?.find((c: any) => c.type === "text");
-      if (textComp) textComp.color = String(args[0] || "#ffffff");
-      return;
-    }
-    case "set_text_color_obj": {
-      // Set text color on OTHER object(s) by name.
-      const targetName = String(args[0] || "");
-      const colorVal = String(args[1] || "#ffffff");
-      const targets = findObjectByNameAll(ctx, targetName);
-      for (const target of targets) {
-        const textComp = target.components?.find((c: any) => c.type === "text");
-        if (textComp) textComp.color = colorVal;
-      }
-      return;
-    }
-    case "set_text_font": {
-      // Set font family on SELF.
-      if (!obj) return;
-      const textComp = obj.components?.find((c: any) => c.type === "text");
-      if (textComp) textComp.fontFamily = String(args[0] || "Arial");
-      return;
-    }
-    case "set_text_font_obj": {
-      // Set font family on OTHER object(s) by name.
-      const targetName = String(args[0] || "");
-      const fontVal = String(args[1] || "Arial");
-      const targets = findObjectByNameAll(ctx, targetName);
-      for (const target of targets) {
-        const textComp = target.components?.find((c: any) => c.type === "text");
-        if (textComp) textComp.fontFamily = fontVal;
-      }
-      return;
-    }
-    case "set_text_size": {
-      // Set font size on SELF.
-      if (!obj) return;
-      const textComp = obj.components?.find((c: any) => c.type === "text");
-      if (textComp) textComp.fontSize = Math.max(1, Number(args[0] || 16));
-      return;
-    }
-    case "set_text_size_obj": {
-      // Set font size on OTHER object(s) by name.
-      const targetName = String(args[0] || "");
-      const sizeVal = Math.max(1, Number(args[1] || 16));
-      const targets = findObjectByNameAll(ctx, targetName);
-      for (const target of targets) {
-        const textComp = target.components?.find((c: any) => c.type === "text");
-        if (textComp) textComp.fontSize = sizeVal;
-      }
-      return;
-    }
-    case "set_text_opacity": {
-      // Set text opacity on SELF. Independent from object opacity.
-      // Value clamped to [0..1]. If object opacity is 0, text is also 0 (combined).
-      if (!obj) return;
-      const textComp = obj.components?.find((c: any) => c.type === "text");
-      if (textComp) {
-        const v = Number(args[0]);
-        textComp.opacity = isNaN(v) ? 1 : Math.max(0, Math.min(1, v));
-      }
-      return;
-    }
-    case "set_text_opacity_obj": {
-      // Set text opacity on OTHER object(s) by name.
-      const targetName = String(args[0] || "");
-      const opacityVal = Math.max(0, Math.min(1, Number(args[1] ?? 1)));
-      const targets = findObjectByNameAll(ctx, targetName);
-      for (const target of targets) {
-        const textComp = target.components?.find((c: any) => c.type === "text");
-        if (textComp) textComp.opacity = opacityVal;
-      }
-      return;
-    }
-    case "style_text": {
-      // Convenience: set SEMUA text styling dalam satu call.
-      // style_text(color="#ff0000", size=24, align="left", font="Arial", shadow=true, opacity=0.8)
-      // Kalau param tak diberi, kekal nilai lama (tak reset).
-      if (!obj) return;
-      const textComp = obj.components?.find((c: any) => c.type === "text");
-      if (!textComp) return;
-      if (kwargs.color !== undefined) textComp.color = String(kwargs.color);
-      if (kwargs.size !== undefined) textComp.fontSize = Math.max(1, Number(kwargs.size));
-      if (kwargs.align !== undefined) textComp.align = String(kwargs.align);
-      if (kwargs.font !== undefined) textComp.fontFamily = String(kwargs.font);
-      if (kwargs.shadow !== undefined) textComp.shadow = Boolean(kwargs.shadow);
-      if (kwargs.outline !== undefined) textComp.outlineWidth = Number(kwargs.outline);
-      if (kwargs.outline_color !== undefined) textComp.outlineColor = String(kwargs.outline_color);
-      if (kwargs.opacity !== undefined) {
-        const op = Number(kwargs.opacity);
-        textComp.opacity = isNaN(op) ? 1 : Math.max(0, Math.min(1, op));
-      }
-      return;
-    }
-    case "style_text_obj": {
-      // style_text_obj("hp_bar", color="#ff0000", size=32, align="right", opacity=0.5)
-      // SEMUA objek nama sama akan kena style.
-      const targetName = String(args[0] || "");
-      const targets = findObjectByNameAll(ctx, targetName);
-      for (const target of targets) {
-        const textComp = target.components?.find((c: any) => c.type === "text");
-        if (!textComp) continue;
-        if (kwargs.color !== undefined) textComp.color = String(kwargs.color);
-        if (kwargs.size !== undefined) textComp.fontSize = Math.max(1, Number(kwargs.size));
-        if (kwargs.align !== undefined) textComp.align = String(kwargs.align);
-        if (kwargs.font !== undefined) textComp.fontFamily = String(kwargs.font);
-        if (kwargs.shadow !== undefined) textComp.shadow = Boolean(kwargs.shadow);
-        if (kwargs.outline !== undefined) textComp.outlineWidth = Number(kwargs.outline);
-        if (kwargs.outline_color !== undefined) textComp.outlineColor = String(kwargs.outline_color);
-        if (kwargs.opacity !== undefined) {
-          const op = Number(kwargs.opacity);
-          textComp.opacity = isNaN(op) ? 1 : Math.max(0, Math.min(1, op));
-        }
-      }
-      return;
-    }
-    case "text_pause":
-    case "pause_typewriter": {
+    case "text_pause": {
       const targetName = args[0] !== undefined ? String(args[0]) : "";
       const targetIds = targetName
         ? findObjectByNameAll(ctx, targetName).map((o: any) => o.id)
@@ -4899,8 +4752,7 @@ function execCall(call: Extract<Expr, { kind: "call" }>, ctx: Ctx, preEvalArgs?:
       }
       return;
     }
-    case "text_resume":
-    case "resume_typewriter": {
+    case "text_resume": {
       const targetName = args[0] !== undefined ? String(args[0]) : "";
       const targetIds = targetName
         ? findObjectByNameAll(ctx, targetName).map((o: any) => o.id)
@@ -4917,8 +4769,7 @@ function execCall(call: Extract<Expr, { kind: "call" }>, ctx: Ctx, preEvalArgs?:
       }
       return;
     }
-    case "text_skip":
-    case "stop_typewriter": {
+    case "text_skip": {
       // Finish typewriter immediately and reveal full text.
       const targetName = args[0] !== undefined ? String(args[0]) : "";
       const targetIds = targetName
@@ -4969,191 +4820,6 @@ function execCall(call: Extract<Expr, { kind: "call" }>, ctx: Ctx, preEvalArgs?:
     //   set_sprite(color="#ff0000", tint=True)     → self properties only
     //   set_sprite("enemy", "enemy_hit.png")       → target object + image
     //   set_sprite_obj("enemy", "enemy_hit.png", color="#ff0000", tint=True)
-    case "set_sprite":
-    case "set_sprite_obj": {
-      const resolveAsset = (raw: string): string | null => {
-        const s = raw.trim();
-        if (!s) return "";
-        if (/^(data:|https?:\/\/|blob:|\/)/i.test(s)) return s;
-        const lower = s.toLowerCase();
-        const stripExt = (n: string) => n.replace(/\.[^/.]+$/, "").toLowerCase();
-        const assets = ctx.assets || [];
-        const exact = assets.find((a: any) =>
-          String(a.name || "").toLowerCase() === lower || String(a.id || "").toLowerCase() === lower
-        );
-        if (exact?.url) return String(exact.url);
-        const noExt = assets.find((a: any) => stripExt(String(a.name || "")) === stripExt(lower));
-        if (noExt?.url) return String(noExt.url);
-        reportWarning(ctx, `${name}: image asset "${s}" not found in Resources.`);
-        return null;
-      };
-
-      const isObjVariant = name === "set_sprite_obj";
-      let targetObjs: any[] = [];
-      let imageArg: string | undefined;
-
-      if (isObjVariant) {
-        const targetName = String(args[0] ?? "").trim();
-        targetObjs = targetName ? findObjectByNameAll(ctx, targetName) : (obj ? [obj] : []);
-        if (targetName && targetObjs.length === 0) {
-          reportError(ctx, `set_sprite_obj: object "${targetName}" not found.`);
-          return;
-        }
-        if (args[1] !== undefined) imageArg = String(args[1]);
-      } else if (args.length >= 2 && typeof args[0] === "string" && typeof args[1] === "string") {
-        // Two-string shorthand: set_sprite("enemy", "enemy_hit.png")
-        const found = findObjectByNameAll(ctx, args[0].trim());
-        if (found.length > 0) {
-          targetObjs = found;
-          imageArg = args[1];
-        } else {
-          reportError(ctx, `set_sprite: object "${args[0]}" not found.`);
-          return;
-        }
-      } else {
-        targetObjs = obj ? [obj] : [];
-        if (args[0] !== undefined) imageArg = String(args[0]);
-      }
-
-      if (kwargs.image !== undefined) imageArg = String(kwargs.image);
-      else if (kwargs.asset !== undefined) imageArg = String(kwargs.asset);
-
-      let resolvedUrl: string | null | undefined = undefined;
-      if (imageArg !== undefined) {
-        resolvedUrl = resolveAsset(imageArg);
-      }
-
-      for (const target of targetObjs) {
-        const spriteComp = target.components?.find((c: any) => c.type === "sprite");
-        if (!spriteComp) {
-          reportWarning(ctx, `${name}: object "${target.name || target.id}" has no Sprite component.`);
-          continue;
-        }
-        if (kwargs.anim !== undefined) {
-          const animComp = target.components?.find((c: any) => c.type === "animation" && c.id === kwargs.anim);
-          if (animComp && animComp.frames?.length > 0) {
-            spriteComp.assetUrl = animComp.frames[0];
-            spriteComp.frameRect = null;
-          }
-        } else if (resolvedUrl !== undefined && resolvedUrl !== null) {
-          spriteComp.assetUrl = resolvedUrl;
-          spriteComp.frameRect = null; // clear any previous sprite-sheet crop
-        }
-        if (kwargs.color !== undefined) spriteComp.color = String(kwargs.color);
-        if (kwargs.tint !== undefined) spriteComp.tint = Boolean(kwargs.tint);
-        if (kwargs.stretch !== undefined) spriteComp.stretch = Boolean(kwargs.stretch);
-        if (kwargs.tile !== undefined) spriteComp.tile = Boolean(kwargs.tile);
-        if (kwargs.tile_scale !== undefined) spriteComp.tileScale = Number(kwargs.tile_scale);
-        if (kwargs.tile_offset_x !== undefined) spriteComp.tileOffsetX = Number(kwargs.tile_offset_x);
-        if (kwargs.tile_offset_y !== undefined) spriteComp.tileOffsetY = Number(kwargs.tile_offset_y);
-      }
-      return;
-    }
-    case "set_opacity": {
-      if (!obj) return;
-      let n = Number(args[0]);
-      if (isNaN(n)) n = 1;
-      obj.transform.opacity = Math.max(0, Math.min(1, n));
-      return;
-    }
-    case "transform": {
-      // SELF-CONTEXT API:
-      //   transform(x=100, y=200, rot=45, sX=2, sY=2, opacity=0.5, ...)
-      //   transform(100, 200)            → SET self x=100, y=200 (positional shorthand)
-      //   transform(100, 200, 45)       → SET self x=100, y=200, rot=45
-      //   transform(100, 200, 45, 2)    → SET self x, y, rot, sX=sY=2 (uniform scale)
-      //   transform(100, 200, 45, 2, 3) → SET self x, y, rot, sX=2, sY=3
-      if (!obj) return;
-      // Positional-arg shorthand: when first arg is a number (and no kwargs
-      // override it), interpret up to 5 positional args as x, y, rot, sX, sY.
-      // This mirrors the natural "transform(x, y, rot, scaleX, scaleY)" form
-      // users reach for when they don't know about kwargs.
-      if (args.length >= 1 && typeof args[0] === "number") {
-        if (kwargs.x === undefined && args.length >= 1) obj.transform.x = Number(args[0]);
-        if (kwargs.y === undefined && args.length >= 2 && typeof args[1] === "number") obj.transform.y = Number(args[1]);
-        if (kwargs.rot === undefined && args.length >= 3 && typeof args[2] === "number") obj.transform.rot = Number(args[2]);
-        if (args.length >= 4 && typeof args[3] === "number") {
-          if (typeof args[4] === "number") {
-            // (..., sX, sY) — per-axis scale
-            if (kwargs.sX === undefined) obj.transform.sX = Number(args[3]);
-            if (kwargs.sY === undefined) obj.transform.sY = Number(args[4]);
-          } else {
-            // (..., sX) — uniform scale
-            if (kwargs.sX === undefined) obj.transform.sX = Number(args[3]);
-            if (kwargs.sY === undefined) obj.transform.sY = Number(args[3]);
-          }
-        }
-      }
-      // Kwargs take precedence (applied after positional defaults).
-      applyTransformKwargs(obj, kwargs);
-      return;
-    }
-    case "transform_obj": {
-      // transform other object(s) by name. Support SINGLE name atau LIST.
-      // MULTIPLE objek dengan nama sama (hasil create()) SEMUA akan kena transform.
-      //   transform_obj("Player", x=100, y=200)         → SET via kwargs (existing)
-      //   transform_obj("Player", 100, 200)             → SET via positional shorthand (NEW)
-      //   transform_obj("Player", 100, 200, 45)         → SET x, y, rot
-      //   transform_obj(["Player", "Enemy"], x=100)      → SET multiple (existing)
-      const arg0 = args[0];
-      const names: string[] = Array.isArray(arg0) ? arg0.map(String) : [String(arg0 || "")];
-      for (const targetName of names) {
-        const targets = findObjectByNameAll(ctx, targetName);
-        for (const target of targets) {
-          // Positional shorthand — applies when args[1] is a number.
-          if (args.length >= 2 && typeof args[1] === "number") {
-            const t = target.transform;
-            if (kwargs.x === undefined) t.x = Number(args[1]);
-            if (kwargs.y === undefined && args.length >= 3 && typeof args[2] === "number") t.y = Number(args[2]);
-            if (kwargs.rot === undefined && args.length >= 4 && typeof args[3] === "number") t.rot = Number(args[3]);
-            if (args.length >= 5 && typeof args[4] === "number") {
-              if (typeof args[5] === "number") {
-                if (kwargs.sX === undefined) t.sX = Number(args[4]);
-                if (kwargs.sY === undefined) t.sY = Number(args[5]);
-              } else {
-                if (kwargs.sX === undefined) t.sX = Number(args[4]);
-                if (kwargs.sY === undefined) t.sY = Number(args[4]);
-              }
-            }
-          }
-          applyTransformKwargs(target, kwargs);
-        }
-      }
-      return;
-    }
-    case "transform_obj_by_id": {
-      // transform other object(s) by ID. ID unik, jadi find() cukup.
-      const arg0 = args[0];
-      const ids: string[] = Array.isArray(arg0) ? arg0.map(String) : [String(arg0 || "")];
-      for (const targetId of ids) {
-        const target = findObjectById(ctx, targetId);
-        if (!target) continue;
-        applyTransformKwargs(target, kwargs);
-      }
-      return;
-    }
-    case "scroll_to": {
-      // scroll_to(x=0, y=0) → set scroll offset on SELF (must be a scroll object).
-      if (!obj || !(obj as any).scroll) return;
-      const sx = kwargs.x !== undefined ? Number(kwargs.x) : Number(args[0] ?? 0);
-      const sy = kwargs.y !== undefined ? Number(kwargs.y) : Number(args[1] ?? 0);
-      (obj as any).scroll.x = clampScroll(obj, "x", isNaN(sx) ? 0 : sx, ctx);
-      (obj as any).scroll.y = clampScroll(obj, "y", isNaN(sy) ? 0 : sy, ctx);
-      return;
-    }
-    case "scroll_obj": {
-      // scroll_obj("name", x=0, y=0) → set scroll offset on another scroll object.
-      const targetName = String(args[0] || "");
-      const targets = findObjectByNameAll(ctx, targetName);
-      for (const target of targets) {
-        if (!(target as any).scroll) continue;
-        const sx = kwargs.x !== undefined ? Number(kwargs.x) : Number(args[1] ?? 0);
-        const sy = kwargs.y !== undefined ? Number(kwargs.y) : Number(args[2] ?? 0);
-        (target as any).scroll.x = clampScroll(target, "x", isNaN(sx) ? 0 : sx, ctx);
-        (target as any).scroll.y = clampScroll(target, "y", isNaN(sy) ? 0 : sy, ctx);
-      }
-      return;
-    }
     case "destroy_obj": {
       // destroy other object(s) by name. SEMUA objek nama sama akan destroy.
       const arg0 = args[0];
@@ -5309,421 +4975,6 @@ function execCall(call: Extract<Expr, { kind: "call" }>, ctx: Ctx, preEvalArgs?:
     // Same pattern for: scale_obj, rotation_obj, opacity_obj,
     //   color_obj, text_obj
     // ============================================================
-    case "position_obj":
-    case "position": {
-      // SELF-CONTEXT + _obj DUAL-MODE (consistent Python-like API):
-      //
-      //   position()                       → GET self {x, y}
-      //   position(100)                   → SET self x=100 (y unchanged)
-      //   position(100, 200)              → SET self x=100, y=200
-      //   position("Player")              → GET Player {x, y}
-      //   position("Player", "x")         → GET Player.x
-      //   position("Player", 100)         → SET Player.x=100  (y unchanged)
-      //   position("Player", 100, 200)    → SET Player x=100, y=200
-      //   position("Player", x=100, y=200) → SET Player via kwargs
-      //   position(x=100, y=200)          → SET self via kwargs
-      const isObjVariant = name === "position_obj";
-      const arg0 = args[0];
-      const arg1 = args[1];
-      const hasKwargs = Object.keys(kwargs).length > 0;
-      // Resolve target.
-      let target: any;
-      let positionalStart = 0;  // index in args where positional SET values start
-      if (isObjVariant) {
-        // _obj variant: arg0 is the target name (or empty → self)
-        const targetName = String(arg0 || "");
-        target = targetName ? findObjectByName(ctx, targetName) : obj;
-        positionalStart = 1;  // args[1], args[2] are x, y
-      } else {
-        // self variant: arg0 is either a NUMBER (positional self-set)
-        // or a STRING (target name for dual-mode).
-        if (arg0 === undefined) {
-          target = obj;
-        } else if (typeof arg0 === "number") {
-          target = obj;
-          positionalStart = 0;  // args[0], args[1] are x, y
-        } else {
-          // arg0 is a string — try as target name first.
-          const targetName = String(arg0);
-          const named = targetName ? findObjectByName(ctx, targetName) : null;
-          if (named) {
-            target = named;
-            positionalStart = 1;
-          } else {
-            // No object with that name → treat as self-positional-set where
-            // the string is interpreted as a coordinate value (rare).
-            target = obj;
-            positionalStart = 0;
-          }
-        }
-      }
-      if (!target) return null;
-      // Determine GET vs SET.
-      // GET: no kwargs AND args looks like (empty | name | name+field)
-      const isPureGetter = !hasKwargs && (
-        args.length === 0 ||
-        (args.length === 1 && typeof arg0 === "string") ||
-        (args.length === 2 && typeof arg0 === "string" && typeof arg1 === "string")
-      );
-      if (isPureGetter) {
-        if (args.length === 2) {
-          const key = String(arg1);
-          return getTransformAlias(target.transform, key);
-        }
-        if (args.length === 1 && isObjVariant) {
-          // position_obj("Player") → {x, y}
-          return { x: target.transform.x, y: target.transform.y };
-        }
-        if (args.length === 1 && !isObjVariant) {
-          // position("Player") — name given as string → GET that obj's pos
-          return { x: target.transform.x, y: target.transform.y };
-        }
-        // position() — no args, no kwargs → GET self {x, y}
-        return { x: target.transform.x, y: target.transform.y };
-      }
-      // SET mode.
-      if (kwargs.x !== undefined) target.transform.x = Number(kwargs.x);
-      if (kwargs.y !== undefined) target.transform.y = Number(kwargs.y);
-      if (!hasKwargs) {
-        // Positional number args after the name (or at start for self-set).
-        const xs = args[positionalStart];
-        const ys = args[positionalStart + 1];
-        if (typeof xs === "number") target.transform.x = Number(xs);
-        if (typeof ys === "number") target.transform.y = Number(ys);
-      }
-      return;
-    }
-    case "scale_obj":
-    case "scale": {
-      // SELF-CONTEXT + _obj DUAL-MODE:
-      //   scale(2)                        → SET self sX=sY=2 (uniform)
-      //   scale(2, 3)                    → SET self sX=2, sY=3
-      //   scale()                        → GET self {x: sX, y: sY}
-      //   scale("Player")                → GET Player {x: sX, y: sY}
-      //   scale("Player", "sX")         → GET Player.sX
-      //   scale("Player", 2)            → SET Player sX=sY=2 (uniform)
-      //   scale("Player", 2, 3)         → SET Player sX=2, sY=3
-      const isObjVariant = name === "scale_obj";
-      const arg0 = args[0];
-      const arg1 = args[1];
-      const hasKwargs = Object.keys(kwargs).length > 0;
-      let target: any;
-      let positionalStart = 0;
-      if (isObjVariant) {
-        const targetName = String(arg0 || "");
-        target = targetName ? findObjectByName(ctx, targetName) : obj;
-        positionalStart = 1;
-      } else {
-        if (arg0 === undefined) {
-          target = obj;
-        } else if (typeof arg0 === "number") {
-          target = obj;
-          positionalStart = 0;
-        } else {
-          const targetName = String(arg0);
-          const named = targetName ? findObjectByName(ctx, targetName) : null;
-          target = named || obj;
-          positionalStart = named ? 1 : 0;
-        }
-      }
-      if (!target) return null;
-      const isPureGetter = !hasKwargs && (
-        args.length === 0 ||
-        (args.length === 1 && typeof arg0 === "string") ||
-        (args.length === 2 && typeof arg0 === "string" && typeof arg1 === "string")
-      );
-      if (isPureGetter) {
-        if (args.length === 2) {
-          const key = String(arg1);
-          if (key === "x" || key === "sX" || key === "width") return target.transform.sX;
-          if (key === "y" || key === "sY" || key === "height") return target.transform.sY;
-          return 0;
-        }
-        return { x: target.transform.sX, y: target.transform.sY };
-      }
-      if (kwargs.x !== undefined) target.transform.sX = Number(kwargs.x);
-      if (kwargs.y !== undefined) target.transform.sY = Number(kwargs.y);
-      if (kwargs.sX !== undefined) target.transform.sX = Number(kwargs.sX);
-      if (kwargs.sY !== undefined) target.transform.sY = Number(kwargs.sY);
-      if (!hasKwargs) {
-        const xs = args[positionalStart];
-        const ys = args[positionalStart + 1];
-        if (typeof xs === "number") {
-          if (typeof ys === "number") {
-            // scale(2, 3) → sX=2, sY=3
-            target.transform.sX = Number(xs);
-            target.transform.sY = Number(ys);
-          } else {
-            // scale(2) → uniform
-            target.transform.sX = Number(xs);
-            target.transform.sY = Number(xs);
-          }
-        }
-      }
-      return;
-    }
-    case "rotation_obj":
-    case "rotation": {
-      // SELF-CONTEXT + _obj DUAL-MODE:
-      //   rotation(45)                  → SET self rot=45
-      //   rotation()                    → GET self {rot}
-      //   rotation("Player")           → GET Player {rot}
-      //   rotation("Player", "rot")    → GET Player.rot
-      //   rotation("Player", 90)       → SET Player.rot=90
-      const isObjVariant = name === "rotation_obj";
-      const arg0 = args[0];
-      const arg1 = args[1];
-      const hasKwargs = Object.keys(kwargs).length > 0;
-      let target: any;
-      let positionalStart = 0;
-      if (isObjVariant) {
-        const targetName = String(arg0 || "");
-        target = targetName ? findObjectByName(ctx, targetName) : obj;
-        positionalStart = 1;
-      } else {
-        if (arg0 === undefined) {
-          target = obj;
-        } else if (typeof arg0 === "number") {
-          target = obj;
-          positionalStart = 0;
-        } else {
-          const targetName = String(arg0);
-          const named = targetName ? findObjectByName(ctx, targetName) : null;
-          target = named || obj;
-          positionalStart = named ? 1 : 0;
-        }
-      }
-      if (!target) return null;
-      const isPureGetter = !hasKwargs && (
-        args.length === 0 ||
-        (args.length === 1 && typeof arg0 === "string") ||
-        (args.length === 2 && typeof arg0 === "string" && typeof arg1 === "string")
-      );
-      if (isPureGetter) {
-        if (args.length === 2) {
-          return target.transform.rot;
-        }
-        return { rot: target.transform.rot };
-      }
-      if (kwargs.rot !== undefined) target.transform.rot = Number(kwargs.rot);
-      if (!hasKwargs) {
-        const rotVal = args[positionalStart];
-        if (typeof rotVal === "number") target.transform.rot = Number(rotVal);
-      }
-      return;
-    }
-    case "opacity_obj":
-    case "opacity": {
-      // SELF-CONTEXT + _obj DUAL-MODE:
-      //   opacity(0.5)                  → SET self opacity=0.5
-      //   opacity()                    → GET self opacity
-      //   opacity("Player")           → GET Player.opacity
-      //   opacity("Player", 0.5)       → SET Player.opacity=0.5
-      const isObjVariant = name === "opacity_obj";
-      const arg0 = args[0];
-      const arg1 = args[1];
-      const hasKwargs = Object.keys(kwargs).length > 0;
-      let target: any;
-      let positionalStart = 0;
-      if (isObjVariant) {
-        const targetName = String(arg0 || "");
-        target = targetName ? findObjectByName(ctx, targetName) : obj;
-        positionalStart = 1;
-      } else {
-        if (arg0 === undefined) {
-          target = obj;
-        } else if (typeof arg0 === "number") {
-          target = obj;
-          positionalStart = 0;
-        } else {
-          const targetName = String(arg0);
-          const named = targetName ? findObjectByName(ctx, targetName) : null;
-          target = named || obj;
-          positionalStart = named ? 1 : 0;
-        }
-      }
-      if (!target) return null;
-      const isPureGetter = !hasKwargs && (
-        args.length === 0 ||
-        (args.length === 1 && typeof arg0 === "string") ||
-        (args.length === 2 && typeof arg0 === "string" && typeof arg1 === "string")
-      );
-      if (isPureGetter) {
-        return target.transform.opacity ?? 1;
-      }
-      if (kwargs.opacity !== undefined) {
-        target.transform.opacity = Math.max(0, Math.min(1, Number(kwargs.opacity)));
-      }
-      if (!hasKwargs) {
-        const opacityVal = args[positionalStart];
-        if (typeof opacityVal === "number") {
-          target.transform.opacity = Math.max(0, Math.min(1, Number(opacityVal)));
-        }
-      }
-      return;
-    }
-    case "color_obj":
-    case "color": {
-      // SELF-CONTEXT + _obj DUAL-MODE:
-      //   color("red")                  → SET self color (when no obj named "red")
-      //   color("#ff0000")             → SET self color="#ff0000"
-      //   color()                      → GET self color
-      //   color("Player")             → GET Player.color
-      //   color("Player", "red")      → SET Player.color="red"
-      //   color("Player", color="red") → SET Player.color via kwargs
-      const isObjVariant = name === "color_obj";
-      const arg0 = args[0];
-      const arg1 = args[1];
-      const hasKwargs = Object.keys(kwargs).length > 0;
-      let target: any;
-      let positionalValueStart = -1;  // index where the color VALUE starts (if any)
-      if (isObjVariant) {
-        // color_obj("Player", ...) — first arg must be name
-        const targetName = String(arg0 || "");
-        target = targetName ? findObjectByName(ctx, targetName) : obj;
-        positionalValueStart = 1;  // color value at args[1] if present
-      } else {
-        // color("red") — is "red" a target name OR a color value?
-        if (arg0 === undefined) {
-          target = obj;
-        } else if (typeof arg0 === "string") {
-          const named = findObjectByName(ctx, String(arg0));
-          if (named) {
-            target = named;  // color("Player") → GET Player.color
-            positionalValueStart = 1;
-          } else {
-            // color("red") — no obj named "red" → SET self color="red"
-            target = obj;
-            positionalValueStart = 0;
-          }
-        } else {
-          // color(123) — number is not a valid name; treat as self-set.
-          // (Unlikely in practice but handle gracefully.)
-          target = obj;
-          positionalValueStart = 0;
-        }
-      }
-      if (!target) return null;
-      const isPureGetter = !hasKwargs && (
-        args.length === 0 ||
-        (isObjVariant && args.length === 1) ||
-        (!isObjVariant && args.length === 1 && positionalValueStart === 1) ||
-        (args.length === 2 && ["color", "hex", "value"].includes(String(arg1)))
-      );
-      if (isPureGetter) {
-        const sprite = (target.components || []).find((c: any) => c.type === "sprite");
-        return sprite ? (sprite.color || target.color || "#fff") : (target.color || "#fff");
-      }
-      // SET mode.
-      let newColor: any;
-      if (hasKwargs) {
-        newColor = kwargs.color ?? kwargs.value;
-      } else if (positionalValueStart >= 0 && args[positionalValueStart] !== undefined) {
-        newColor = args[positionalValueStart];
-      }
-      if (newColor !== undefined) {
-        const sprite = (target.components || []).find((c: any) => c.type === "sprite");
-        if (sprite) sprite.color = String(newColor);
-        else target.color = String(newColor);
-      }
-      return;
-    }
-    case "text_obj":
-    case "text": {
-      // SELF-CONTEXT + _obj DUAL-MODE:
-      //   text("Hello")                → SET self text="Hello" (when no obj named "Hello")
-      //   text()                       → GET self text
-      //   text("Player")              → GET Player.text
-      //   text("Player", "Bye")      → SET Player.text="Bye"
-      //   text("Player", "Bye", color="#fff", size=30)
-      const isObjVariant = name === "text_obj";
-      const arg0 = args[0];
-      const arg1 = args[1];
-      const hasKwargs = Object.keys(kwargs).length > 0;
-      let target: any;
-      let positionalValueStart = -1;
-      if (isObjVariant) {
-        const targetName = String(arg0 || "");
-        target = targetName ? findObjectByName(ctx, targetName) : obj;
-        positionalValueStart = 1;
-      } else {
-        if (arg0 === undefined) {
-          target = obj;
-        } else if (typeof arg0 === "string") {
-          const named = findObjectByName(ctx, String(arg0));
-          if (named) {
-            target = named;
-            positionalValueStart = 1;
-          } else {
-            target = obj;
-            positionalValueStart = 0;
-          }
-        } else {
-          target = obj;
-          positionalValueStart = 0;
-        }
-      }
-      if (!target) return null;
-      const isPureGetter = !hasKwargs && (
-        args.length === 0 ||
-        (isObjVariant && args.length === 1) ||
-        (!isObjVariant && args.length === 1 && positionalValueStart === 1)
-      );
-      if (isPureGetter) {
-        const textComp = (target.components || []).find((c: any) => c.type === "text");
-        return textComp ? (textComp.text || "") : "";
-      }
-      // SET mode.
-      const textValue = positionalValueStart >= 0 ? args[positionalValueStart] : undefined;
-      const textComp = (target.components || []).find((c: any) => c.type === "text");
-      if (textComp) {
-        if (textValue !== undefined) textComp.text = String(textValue);
-        if (kwargs.color !== undefined) textComp.color = String(kwargs.color);
-        if (kwargs.size !== undefined) textComp.fontSize = Number(kwargs.size);
-        if (kwargs.font !== undefined) textComp.fontFamily = String(kwargs.font);
-        if (kwargs.align !== undefined) textComp.align = String(kwargs.align);
-      } else if (textValue !== undefined) {
-        target.components = target.components || [];
-        target.components.push({
-          type: "text",
-          text: String(textValue),
-          color: kwargs.color || "#fff",
-          fontSize: kwargs.size || 16,
-        });
-      }
-      return;
-    }
-    case "world_obj":
-    case "world": {
-      // Get world position of an object (recursive through parents)
-      // world_obj("Player")             → {x, y, rot}
-      // world_obj("Player", "wx")        → 100 (world x value)
-      const targetName = String(args[0] || "");
-      const arg1 = args[1];
-      const target = targetName ? findObjectByName(ctx, targetName) : obj;
-      if (!target) return null;
-      let wx = target.transform.x;
-      let wy = target.transform.y;
-      let wrot = target.transform.rot;
-      let current = target;
-      while (current.parentId) {
-        const parent = findObjectById(ctx, current.parentId);
-        if (!parent) break;
-        wx += parent.transform.x;
-        wy += parent.transform.y;
-        wrot += parent.transform.rot;
-        current = parent;
-      }
-      if (arg1 !== undefined && typeof arg1 === "string") {
-        // GET specific component
-        if (arg1 === "wx" || arg1 === "x") return wx;
-        if (arg1 === "wy" || arg1 === "y") return wy;
-        if (arg1 === "wrot" || arg1 === "rot") return wrot;
-        return 0;
-      }
-      return { x: wx, y: wy, rot: wrot };
-    }
-    case "create_obj":
     case "create": {
       // FIX (SHADOWED CASE — critical): this switch punya DUA `case "create"`
       // sebelum ni — yang LEGACY (4413, clone tanpa re-id children) berada
@@ -5938,17 +5189,6 @@ function execCall(call: Extract<Expr, { kind: "call" }>, ctx: Ctx, preEvalArgs?:
       const nameOrPath = String(args[0] || "");
       if (!nameOrPath) return [];
       return findObjectByNameAll(ctx, nameOrPath);
-    }
-    case "get_prop": {
-      const targetName = String(args[0] || "");
-      const propName = String(args[1] || "");
-      const target = findObjectByName(ctx, targetName) || findObjectById(ctx, targetName);
-      if (!target) return undefined;
-      if (propName === "x") return target.transform?.x;
-      if (propName === "y") return target.transform?.y;
-      if (propName === "name") return target.name;
-      if (propName === "id") return target.id;
-      return (target as any)[propName];
     }
     case "collide_with": {
       const targetName = String(args[0] || "");
@@ -6338,12 +5578,6 @@ function execCall(call: Extract<Expr, { kind: "call" }>, ctx: Ctx, preEvalArgs?:
       if (!target) return false;
       return (target.tags || []).includes(String(args[1] || ""));
     }
-    case "set_layer": {
-      const target = findObjectByName(ctx, String(args[0] || ""));
-      if (!target) return false;
-      target.layer = String(args[1] || "default");
-      return true;
-    }
     case "is_grounded": {
       return isGroundedByName(ctx, args[0] !== undefined ? String(args[0]) : undefined);
     }
@@ -6485,40 +5719,6 @@ function execCall(call: Extract<Expr, { kind: "call" }>, ctx: Ctx, preEvalArgs?:
     // ====== DYNAMIC GETTERS ======
     // Baca VALUE dari object lain — supaya variable boleh pegang dynamic data, bukan static.
     // Contoh: g.enemy_x = get_position_x("enemy")  ← ambik position real-time
-    case "get_text": {
-      // get_text("hp_bar") → return text content from object
-      const targetName = String(args[0] || "");
-      const target = findObjectByName(ctx, targetName);
-      if (!target) {
-        requireObjectFound(ctx, targetName, 0, "get_text");
-        return "";
-      }
-      const textComp = target.components?.find((c: any) => c.type === "text");
-      if (!textComp) {
-        reportWarning(ctx, `get_text("${targetName}") failed: object has no Text component.`);
-      }
-      return textComp?.text ?? "";
-    }
-    case "get_position_x": {
-      // get_position_x()         → return x position of SELF (the script owner)
-      // get_position_x("player") → return x position of named object. Case-insensitive.
-      const targetName = String(args[0] || "");
-      const target = targetName ? findObjectByName(ctx, targetName) : obj;
-      if (!target) {
-        requireObjectFound(ctx, targetName, 0, "get_position_x");
-        return 0;
-      }
-      return target.transform.x;
-    }
-    case "get_position_y": {
-      const targetName = String(args[0] || "");
-      const target = targetName ? findObjectByName(ctx, targetName) : obj;
-      if (!target) {
-        requireObjectFound(ctx, targetName, 0, "get_position_y");
-        return 0;
-      }
-      return target.transform.y;
-    }
     case "get_world_x": {
       // get_world_x()            → WORLD x of SELF (local + parent offset)
       // get_world_x("player")    → WORLD x of named object
@@ -6548,16 +5748,6 @@ function execCall(call: Extract<Expr, { kind: "call" }>, ctx: Ctx, preEvalArgs?:
       }
       return getWorldTransform(target, ctx).rot;
     }
-    case "get_scroll_x": {
-      const targetName = String(args[0] || "");
-      const target = targetName ? findObjectByName(ctx, targetName) : obj;
-      return target ? ((target as any).scroll?.x ?? 0) : 0;
-    }
-    case "get_scroll_y": {
-      const targetName = String(args[0] || "");
-      const target = targetName ? findObjectByName(ctx, targetName) : obj;
-      return target ? ((target as any).scroll?.y ?? 0) : 0;
-    }
     case "get_velocity_x": {
       // get_velocity_x()         → return vx of SELF
       // get_velocity_x("player") → return vx of named object
@@ -6580,132 +5770,105 @@ function execCall(call: Extract<Expr, { kind: "call" }>, ctx: Ctx, preEvalArgs?:
       const vel = ctx.velocities.find((v: any) => v.id === target.id);
       return vel ? vel.vy : 0;
     }
-    case "get_sprite_url": {
-      // get_sprite_url()         → return asset URL of SELF
-      // get_sprite_url("player") → return asset URL of named object
-      const targetName = String(args[0] || "");
+    case "world_obj":
+    case "world": {
+      // Get world transform of an object (recursive orbit through parent chain).
+      // world()                          → { x, y, rot } for self
+      // world("Player") / world_obj("Player") → { x, y, rot } for Player
+      // world_obj("Player", "wx")        → world x scalar (also accepts x/wy/y/wrot/rot)
+      const targetName = String(args[0] ?? "").trim();
+      const arg1 = args[1];
       const target = targetName ? findObjectByName(ctx, targetName) : obj;
-      if (!target) {
-        requireObjectFound(ctx, targetName, 0, "get_sprite_url");
-        return "";
-      }
-      const spriteComp = target.components?.find((c: any) => c.type === "sprite");
-      return spriteComp?.assetUrl ?? "";
-    }
-    case "get_color": {
-      // get_color()         → return sprite color of SELF
-      // get_color("player") → return sprite color of named object
-      const targetName = String(args[0] || "");
-      const target = targetName ? findObjectByName(ctx, targetName) : obj;
-      if (!target) {
-        requireObjectFound(ctx, targetName, 0, "get_color");
-        return "";
-      }
-      const spriteComp = target.components?.find((c: any) => c.type === "sprite");
-      // Fall back to target.color if no sprite (mirrors `color()` getter behavior).
-      return spriteComp?.color ?? target.color ?? "";
-    }
-    case "get_opacity": {
-      // get_opacity()         → return opacity 0..1 of SELF
-      // get_opacity("player") → return opacity of named object
-      const targetName = String(args[0] || "");
-      const target = targetName ? findObjectByName(ctx, targetName) : obj;
-      if (!target) {
-        requireObjectFound(ctx, targetName, 0, "get_opacity");
-        return 1;
-      }
-      return target.transform.opacity ?? 1;
-    }
-    case "get_rotation": {
-      const targetName = String(args[0] || "");
-      const target = targetName ? findObjectByName(ctx, targetName) : obj;
-      if (!target) {
-        requireObjectFound(ctx, targetName, 0, "get_rotation");
+      if (!target) return null;
+      const w = getWorldTransform(target, ctx);
+      if (arg1 !== undefined && typeof arg1 === "string") {
+        if (arg1 === "wx" || arg1 === "x") return w.x;
+        if (arg1 === "wy" || arg1 === "y") return w.y;
+        if (arg1 === "wrot" || arg1 === "rot") return w.rot;
         return 0;
       }
-      return target.transform.rot;
+      return { x: w.x, y: w.y, rot: w.rot };
     }
-    case "get_scale_x": {
-      const targetName = String(args[0] || "");
-      const target = targetName ? findObjectByName(ctx, targetName) : obj;
+    case "add_component": {
+      // add_component(target, component_type, **kwargs) → boolean
+      const targetName = String(args[0] ?? "").trim();
+      const compType = String(args[1] ?? "").trim();
+      const target = resolveLifecycleTarget(ctx, targetName);
       if (!target) {
-        requireObjectFound(ctx, targetName, 0, "get_scale_x");
-        return 0;
+        reportWarning(ctx, `add_component: object "${targetName}" not found. ${suggestObjectName(ctx, targetName)}`);
+        return false;
       }
-      return target.transform.sX;
+      if (!COMPONENT_TYPES.has(compType)) {
+        reportWarning(ctx, `add_component: invalid component type "${compType}". Valid types: ${Array.from(COMPONENT_TYPES).join(", ")}.`);
+        return false;
+      }
+      if (compType === "script") {
+        reportWarning(ctx, `add_component: adding "script" components at runtime is not supported (script code cannot be compiled or attached dynamically).`);
+        return false;
+      }
+      if (!Array.isArray(target.components)) target.components = [];
+      if (target.components.some((c: any) => c.type === compType)) {
+        reportWarning(ctx, `add_component: object "${target.name || target.id}" already has a "${compType}" component.`);
+        return false;
+      }
+      const created = createComponent(compType as any);
+      target.components.push(created);
+      if (compType === "rigidbody") {
+        target.components = maybeAddCollisionForRigidbody(
+          target.components,
+          Number(target.transform?.sX ?? 50),
+          Number(target.transform?.sY ?? 50),
+        );
+      }
+      if (Object.keys(kwargs).length > 0) {
+        applyGroupKwargs(target, compType, kwargs, makeSchemaCtx(ctx));
+      }
+      if (compType === "rigidbody" || compType === "collision") {
+        syncPhysicsBodies(ctx.objects || [], ctx.velocities || [], Number(ctx.globals?.world_gravity ?? 1500));
+      }
+      return true;
     }
-    case "get_scale_y": {
-      const targetName = String(args[0] || "");
-      const target = targetName ? findObjectByName(ctx, targetName) : obj;
+    case "remove_component": {
+      // remove_component(target, component_type) → boolean
+      const targetName = String(args[0] ?? "").trim();
+      const compType = String(args[1] ?? "").trim();
+      const target = resolveLifecycleTarget(ctx, targetName);
       if (!target) {
-        requireObjectFound(ctx, targetName, 0, "get_scale_y");
-        return 0;
+        reportWarning(ctx, `remove_component: object "${targetName}" not found. ${suggestObjectName(ctx, targetName)}`);
+        return false;
       }
-      return target.transform.sY;
-    }
-    case "get_z": {
-      const targetName = String(args[0] || "");
-      const target = targetName ? findObjectByName(ctx, targetName) : obj;
-      return target ? (target.transform.z ?? 0) : 0;
-    }
-    case "get_name": {
-      // get_name()         → return name of SELF
-      // get_name("o3")      → return name by ID (atau name by name = same)
-      const targetId = String(args[0] || "");
-      if (!targetId) return obj?.name || "";
-      const target = ctx.objects.find((o: any) =>
-        o.id === targetId || o.name === targetId
-      );
-      return target ? target.name : "";
-    }
-    case "get_id": {
-      // get_id()         → return ID of SELF
-      // get_id("player") → return ID by name
-      const targetName = String(args[0] || "");
-      if (!targetName) return obj?.id || "";
-      const target = findObjectByName(ctx, targetName);
-      return target ? target.id : "";
-    }
-    case "get_text_color": {
-      // get_text_color()         → return text color of SELF
-      // get_text_color("hp_bar") → return text color of named object
-      const targetName = String(args[0] || "");
-      const target = targetName ? findObjectByName(ctx, targetName) : obj;
-      if (!target) return "";
-      const textComp = target.components?.find((c: any) => c.type === "text");
-      return textComp?.color ?? "";
-    }
-    case "get_text_size": {
-      const targetName = String(args[0] || "");
-      const target = targetName ? findObjectByName(ctx, targetName) : obj;
-      if (!target) return 0;
-      const textComp = target.components?.find((c: any) => c.type === "text");
-      return textComp?.fontSize ?? 0;
-    }
-    case "get_text_font": {
-      const targetName = String(args[0] || "");
-      const target = targetName ? findObjectByName(ctx, targetName) : obj;
-      if (!target) return "";
-      const textComp = target.components?.find((c: any) => c.type === "text");
-      return textComp?.fontFamily ?? "";
-    }
-    case "get_text_align": {
-      const targetName = String(args[0] || "");
-      const target = targetName ? findObjectByName(ctx, targetName) : obj;
-      if (!target) return "";
-      const textComp = target.components?.find((c: any) => c.type === "text");
-      return textComp?.align ?? "center";
+      if (!COMPONENT_TYPES.has(compType)) {
+        reportWarning(ctx, `remove_component: invalid component type "${compType}". Valid types: ${Array.from(COMPONENT_TYPES).join(", ")}.`);
+        return false;
+      }
+      if (compType === "script") {
+        reportWarning(ctx, `remove_component: removing "script" components at runtime is not allowed to avoid mutating authored scripts.`);
+        return false;
+      }
+      if (!Array.isArray(target.components) || !target.components.some((c: any) => c.type === compType)) {
+        reportWarning(ctx, `remove_component: object "${target.name || target.id}" does not have a "${compType}" component.`);
+        return false;
+      }
+      target.components = target.components.filter((c: any) => c.type !== compType);
+      if (compType === "wheel") {
+        clearWheelJoint(target.id);
+      }
+      if (compType === "rigidbody" || compType === "collision") {
+        syncPhysicsBodies(ctx.objects || [], ctx.velocities || [], Number(ctx.globals?.world_gravity ?? 1500));
+      }
+      return true;
     }
     case "has_component": {
-      // has_component("player", "rigidbody") → true/false
-      // has_component("rigidbody")           → check on SELF (NEW)
-      const targetName = String(args[0] || "");
-      const compType = String(args[1] || "");
-      // When only ONE arg given, treat it as compType on self.
-      const target = (args.length >= 2 && targetName) ? findObjectByName(ctx, targetName) : obj;
-      const checkType = args.length >= 2 ? compType : targetName;
+      // Uniform 2-argument signature: has_component(target, component_type) → boolean
+      if (args.length < 2) {
+        reportWarning(ctx, 'has_component expects 2 arguments: has_component(target, component_type).');
+        return false;
+      }
+      const target = resolveLifecycleTarget(ctx, args[0]);
       if (!target) return false;
-      return (target.components || []).some((c: any) => c.type === checkType);
+      const compType = String(args[1] ?? "").trim();
+      if (!COMPONENT_TYPES.has(compType)) return false;
+      return Array.isArray(target.components) && target.components.some((c: any) => c.type === compType);
     }
     default: {
       // Try expression-level call (math functions, user functions, etc.)
@@ -6977,6 +6140,11 @@ export function runEvent(
   for (const diag of drainEngineDiagnostics()) reportWarning(ctx, diag.msg);
 
   // Find matching events
+  const isUIEvent =
+    eventName === "event_ui_change" ||
+    eventName === "event_ui_submit" ||
+    eventName === "event_ui_focus" ||
+    eventName === "event_ui_blur";
   const isBroadcastEventWithTouchTypeFilter =
     eventName === "event_collision_enter" ||
     eventName === "event_collision_stay" ||
@@ -6984,6 +6152,15 @@ export function runEvent(
     eventName === "event_animation_finish";
   const matches = program.filter(ev => {
     if (ev.event !== eventName) return false;
+    if (isUIEvent) {
+      if (targetName) {
+        if (!ev.touchType) return false;
+        if (!matchEventArg(ev.touchType, targetName, ctx)) return false;
+      } else {
+        if (ev.touchType) return false;
+      }
+      return true;
+    }
     // For collision + animation_finish events, the filter lives in
     // `ev.touchType` and matches EITHER the OTHER object's name OR the
     // SCRIPT OWNER's name/path (symmetric — users naturally expect

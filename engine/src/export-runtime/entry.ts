@@ -11,7 +11,8 @@ import type { RuntimeSceneSnapshot } from "@/lib/runtimeBootstrap";
 import { getLogicalSizeForMode, resolveProjectResolutionMode, type ResolutionMode } from "@/lib/gameResolution";
 import { execBuiltinCall, parseScriptWithDiagnostics } from "@/lib/scriptEngine";
 import { type BytecodeYield } from "@/lib/bytecode";
-import { ensureBox2DReady } from "@/lib/physicsWorld";
+import { ensureBox2DReady, resetPhysicsWorld } from "@/lib/physicsWorld";
+import { drainEngineDiagnostics } from "@/lib/errorReporter";
 import { syncAnchorsToRuntime, computeVisibleRegionSimple, type VisibleRegion } from "@/lib/anchorUtils";
 import { flattenWithWorldTransform, computeParallaxFactors, applyRenderInterpolation } from "@/lib/childUtils";
 import { TilemapDomRenderer, worldRectToTilemapViewport } from "@/lib/tilemapRender";
@@ -179,6 +180,82 @@ export class StandaloneGame {
     anchorMap: Map<string, any>;
   };
   private frame = 0;
+  private started = false;
+  private stopped = false;
+  private inputCleanup: Array<() => void> = [];
+  private joystickCleanup: Array<() => void> = [];
+  private activeJoystickCleanup: Array<() => void> = [];
+  private viewportCleanup: Array<() => void> = [];
+
+  private addTrackedListener(
+    target: EventTarget | null | undefined,
+    type: string,
+    listener: EventListenerOrEventListenerObject,
+    options: AddEventListenerOptions | boolean | undefined,
+    bucket: Array<() => void>
+  ) {
+    if (!target || typeof target.addEventListener !== "function") return;
+    target.addEventListener(type, listener, options);
+    bucket.push(() => {
+      try {
+        target.removeEventListener(type, listener, options);
+      } catch {}
+    });
+  }
+
+  private runCleanup(bucket: Array<() => void>) {
+    while (bucket.length > 0) {
+      const fn = bucket.pop();
+      try { fn?.(); } catch {}
+    }
+  }
+
+  private createResetRuntimeState(running = false): StandaloneState {
+    const empty: any = {
+      scenes: [],
+      activeSceneId: "",
+      objects: [],
+      inactiveObjects: [],
+      globals: {},
+      locals: {},
+      velocities: [],
+      camera: {
+        x: 0,
+        y: 0,
+        targetId: null,
+        smooth: 0,
+        offsetX: 0,
+        offsetY: 0,
+        deadzone: 0,
+        cameraShake: { intensity: 0, until: 0 },
+        _shakeOffsetX: 0,
+        _shakeOffsetY: 0,
+      },
+      cameraShake: { intensity: 0, until: 0 },
+      globalRAM: {},
+      localization: this.state?.localization,
+      activeLocale: this.state?.activeLocale ?? "",
+      storagePrefix: this.state?.storagePrefix ?? "",
+      pendingSceneRef: null,
+      running,
+      paused: false,
+      keyboard: {},
+      typewriters: {},
+      debugVars: {},
+      streamSceneQueue: [],
+      streamCompleted: [],
+      loadingProgress: {},
+      createdIds: [],
+      runtimeErrors: [],
+      physicsContacts: [],
+      physicsContactKeys: new Set<string>(),
+      physicsContactMap: new Map<string, any>(),
+      physicsContactGrace: new Map<string, any>(),
+      allObjectNames: [],
+      allSoundNames: [],
+    };
+    return empty;
+  }
   /**
    * PHASE-1 PR5 — backward-compatible accessors. The old runtime kept
    * `lastTime`/`lastFrameTime` as plain fields; the kernel loop keeps
@@ -237,6 +314,16 @@ export class StandaloneGame {
    */
   /** TILEMAP: pelukis kanvas per objek tilemap (kekal merentas frame). */
   private tilemapRenderers = new Map<string, TilemapDomRenderer>();
+  /** UI CONTROL: kekalkan nod DOM kawalan UI merentas frame supaya input tak hilang fokus. */
+  private uiControlCache = new Map<string, {
+    wrap: HTMLDivElement;
+    control: HTMLDivElement;
+    kind: string;
+    optionsKey: string;
+    currentObj: any;
+    currentUi: any;
+    update: (ui: any) => void;
+  }>();
 
   private measureTileSize(url: string, height = false): number {
     const cached = this.tileSizeCache.get(url);
@@ -515,6 +602,49 @@ export class StandaloneGame {
   }
 
   start() {
+    // Clean up any prior listeners/loop/timers first so repeated start()
+    // or restart after stop() never duplicates handlers or DOM controls.
+    this.runCleanup(this.viewportCleanup);
+    if (this.resizeObserver) {
+      try { this.resizeObserver.disconnect(); } catch {}
+      this.resizeObserver = null;
+    }
+    if (this.frame) {
+      cancelAnimationFrame(this.frame);
+      this.frame = 0;
+    }
+    if (this._msgTimer) {
+      clearTimeout(this._msgTimer);
+      this._msgTimer = 0;
+    }
+
+    if (this.stopped) {
+      // Restarting after stop(): rebuild completely fresh runtime state from
+      // the immutable package snapshot while keeping persistent localStorage
+      // player data untouched.
+      this.resolutionMode = resolveProjectResolutionMode(this.pkg.project);
+      this.logicalSize = getLogicalSizeForMode(this.resolutionMode);
+      this.stage.style.width = `${this.logicalSize.w}px`;
+      this.stage.style.height = `${this.logicalSize.h}px`;
+      this.state = createInitialState(
+        this.pkg as any,
+        { log: (msg, level) => this.log(msg, level === "error" ? "error" : "log") } as any,
+        typeof navigator !== "undefined" && navigator.language ? navigator.language : ""
+      );
+      this.anchorMap = new Map();
+      this.loopCtx.state = this.state;
+      this.loopCtx.logicalSize = this.logicalSize;
+      this.loopCtx.anchorMap = this.anchorMap;
+      this.loopCtx.lastTime.current = 0;
+      this.loopCtx.lastFrameTime.current = 0;
+      this.setupJoysticks();
+    }
+
+    this.stopped = false;
+    this.started = true;
+    this.state.running = true;
+    this.state.paused = false;
+
     this.bindInput();
     this.resize();
     // FIX (RUNTIME VIEWPORT): Mirror the editor's listener set so the
@@ -524,19 +654,19 @@ export class StandaloneGame {
     // fullscreenchange (entering/exiting fullscreen). Plus a ResizeObserver
     // on the root element catches changes that don't fire window resize
     // (e.g. CSS rotation of #app by the player shell on portrait mobile).
-    window.addEventListener("resize", this.onViewportChange);
-    window.addEventListener("orientationchange", this.onViewportChange);
-    document.addEventListener("fullscreenchange", this.onViewportChange);
-    document.addEventListener("webkitfullscreenchange", this.onViewportChange as any);
+    this.addTrackedListener(window, "resize", this.onViewportChange, undefined, this.viewportCleanup);
+    this.addTrackedListener(window, "orientationchange", this.onViewportChange, undefined, this.viewportCleanup);
+    this.addTrackedListener(document, "fullscreenchange", this.onViewportChange, undefined, this.viewportCleanup);
+    this.addTrackedListener(document, "webkitfullscreenchange", this.onViewportChange as any, undefined, this.viewportCleanup);
     // FIX (VISIBILITYCHANGE): Editor's GameEngineApp.tsx:961 listens for
     // visibilitychange to re-measure the viewport (the wrapper size can
     // change between backgrounded and foregrounded states, especially on
     // mobile where the URL bar visibility flips). Without this listener,
     // the runtime's deviceSize could be stale after tab refocus.
-    document.addEventListener("visibilitychange", this.onViewportChange);
+    this.addTrackedListener(document, "visibilitychange", this.onViewportChange, undefined, this.viewportCleanup);
     if ((window as any).visualViewport) {
-      (window as any).visualViewport.addEventListener("resize", this.onViewportChange);
-      (window as any).visualViewport.addEventListener("scroll", this.onViewportChange);
+      this.addTrackedListener((window as any).visualViewport, "resize", this.onViewportChange, undefined, this.viewportCleanup);
+      this.addTrackedListener((window as any).visualViewport, "scroll", this.onViewportChange, undefined, this.viewportCleanup);
     }
     try {
       if (typeof ResizeObserver !== "undefined" && this.root) {
@@ -591,34 +721,82 @@ export class StandaloneGame {
   // reference. Re-measures the device size, recomputes the stage scale, and
   // lets the next tick re-bake anchors using the new visible region.
   private onViewportChange = () => {
+    if (!this.state.running) return;
     this.deviceSize = this.measureDeviceSize();
     this.resize();
   };
 
   stop() {
+    const shouldFireStop = this.started && !this.stopped && this.state.running;
+    if (shouldFireStop) {
+      try { this.executeEvent("event_stop"); } catch {}
+    }
+
+    this.stopped = true;
+    this.started = false;
     this.state.running = false;
-    cancelAnimationFrame(this.frame);
-    this.executeEvent("event_stop");
-    for (const sounds of this.audio.values()) sounds.forEach((sound) => sound.pause());
-    this.audio.clear();
-    // FIX (RUNTIME VIEWPORT): Detach all viewport listeners so a stopped
-    // game doesn't keep resizing / holding references.
-    try {
-      window.removeEventListener("resize", this.onViewportChange);
-      window.removeEventListener("orientationchange", this.onViewportChange);
-      document.removeEventListener("fullscreenchange", this.onViewportChange);
-      document.removeEventListener("webkitfullscreenchange", this.onViewportChange as any);
-      // FIX (VISIBILITYCHANGE): Match the listener added in start().
-      document.removeEventListener("visibilitychange", this.onViewportChange);
-      if ((window as any).visualViewport) {
-        (window as any).visualViewport.removeEventListener("resize", this.onViewportChange);
-        (window as any).visualViewport.removeEventListener("scroll", this.onViewportChange);
+    this.state.paused = false;
+
+    if (this.frame) {
+      cancelAnimationFrame(this.frame);
+      this.frame = 0;
+    }
+    if (this._msgTimer) {
+      clearTimeout(this._msgTimer);
+      this._msgTimer = 0;
+    }
+    this.messages.textContent = "";
+    this.messages.style.display = "none";
+
+    const stoppedAudio = new Set<HTMLAudioElement>();
+    for (const sounds of this.audio.values()) {
+      for (const sound of sounds) {
+        if (stoppedAudio.has(sound)) continue;
+        stoppedAudio.add(sound);
+        try {
+          sound.pause();
+          sound.currentTime = 0;
+        } catch {}
       }
+    }
+    this.audio.clear();
+
+    this.scriptTasks.length = 0;
+    this.programCache.clear();
+    this.uiControlCache.clear();
+    for (const renderer of this.tilemapRenderers.values()) {
+      try { renderer.destroy(); } catch {}
+    }
+    this.tilemapRenderers.clear();
+    this.activePointers.clear();
+    this.scrollDrag = null;
+    this.transitioning = false;
+    this.anchorMap?.clear();
+    this.loopCtx.lastTime.current = 0;
+    this.loopCtx.lastFrameTime.current = 0;
+
+    // Detach all runtime listeners (input, joystick, viewport, ResizeObserver).
+    this.runCleanup(this.activeJoystickCleanup);
+    this.runCleanup(this.joystickCleanup);
+    this.runCleanup(this.inputCleanup);
+    this.runCleanup(this.viewportCleanup);
+    try {
       if (this.resizeObserver) {
         this.resizeObserver.disconnect();
         this.resizeObserver = null;
       }
     } catch {}
+
+    // Reset shared physics world & diagnostics queue. Never touch localStorage
+    // so persistent player saves survive Stop/restart.
+    try { resetPhysicsWorld(); } catch {}
+    try { drainEngineDiagnostics(); } catch {}
+
+    // Reset temporary runtime state & clear DOM layers so restart starts clean.
+    this.state = this.createResetRuntimeState(false);
+    this.loopCtx.state = this.state;
+    this.worldLayer.replaceChildren();
+    this.controlLayer.replaceChildren();
   }
 
   /**
@@ -738,6 +916,9 @@ export class StandaloneGame {
   }
 
   private setupJoysticks() {
+    this.runCleanup(this.activeJoystickCleanup);
+    this.runCleanup(this.joystickCleanup);
+    this.controlLayer.replaceChildren();
     for (const joystick of this.pkg.project.joysticks || []) {
       const size = Math.max(24, Number(joystick.size || 80));
       const knobSize = Math.min(size, Math.max(12, Number(joystick.knobSize || 30)));
@@ -803,7 +984,7 @@ export class StandaloneGame {
       // even if the finger drifts outside the small joystick base div,
       // which is the #1 cause of "joystick tak gerak on touch screen".
       const onWinMove = (event: PointerEvent) => {
-        if (!active) return;
+        if (!active || !this.state.running) return;
         event.preventDefault();
         publish(event);
       };
@@ -812,35 +993,48 @@ export class StandaloneGame {
         event.preventDefault();
         active = false;
         try { base.releasePointerCapture(event.pointerId); } catch {}
-        publish(event, true);
-        window.removeEventListener("pointermove", onWinMove);
-        window.removeEventListener("pointerup", onWinUp);
-        window.removeEventListener("pointercancel", onWinUp);
+        if (this.state.running) publish(event, true);
+        this.runCleanup(this.activeJoystickCleanup);
       };
-      base.addEventListener("pointerdown", (event) => {
-        // DO NOT stopPropagation — wrapper still needs event_screen_touch.
-        // Hint pointer capture (best-effort) so the browser treats this as a drag.
-        try { base.setPointerCapture(event.pointerId); } catch {}
-        active = true;
-        publish(event);
-        // Attach window listeners — authoritative move/up source.
-        const opts: AddEventListenerOptions = { passive: false };
-        window.addEventListener("pointermove", onWinMove, opts);
-        window.addEventListener("pointerup", onWinUp, opts);
-        window.addEventListener("pointercancel", onWinUp, opts);
-      });
+      this.addTrackedListener(
+        base,
+        "pointerdown",
+        ((event: PointerEvent) => {
+          if (!this.state.running) return;
+          // DO NOT stopPropagation — wrapper still needs event_screen_touch.
+          // Hint pointer capture (best-effort) so the browser treats this as a drag.
+          try { base.setPointerCapture(event.pointerId); } catch {}
+          active = true;
+          publish(event);
+          // Attach window listeners — authoritative move/up source.
+          const opts: AddEventListenerOptions = { passive: false };
+          this.runCleanup(this.activeJoystickCleanup);
+          this.addTrackedListener(window, "pointermove", onWinMove as EventListener, opts, this.activeJoystickCleanup);
+          this.addTrackedListener(window, "pointerup", onWinUp as EventListener, opts, this.activeJoystickCleanup);
+          this.addTrackedListener(window, "pointercancel", onWinUp as EventListener, opts, this.activeJoystickCleanup);
+        }) as EventListener,
+        undefined,
+        this.joystickCleanup
+      );
       // Element-level fallback (resilience only — window listeners do the real work).
-      base.addEventListener("pointermove", (event) => {
-        if (!active) return;
-        publish(event);
-      });
-      base.addEventListener("pointerup", onWinUp);
-      base.addEventListener("pointercancel", onWinUp);
+      this.addTrackedListener(
+        base,
+        "pointermove",
+        ((event: PointerEvent) => {
+          if (!active || !this.state.running) return;
+          publish(event);
+        }) as EventListener,
+        undefined,
+        this.joystickCleanup
+      );
+      this.addTrackedListener(base, "pointerup", onWinUp as EventListener, undefined, this.joystickCleanup);
+      this.addTrackedListener(base, "pointercancel", onWinUp as EventListener, undefined, this.joystickCleanup);
       this.controlLayer.appendChild(base);
     }
   }
 
   private bindInput() {
+    this.runCleanup(this.inputCleanup);
     // FIX (KEY STATE PARITY — event parity vs editor):
     // The shared `scriptEngine.ts` reads keyboard state from
     // `globals._keysDown` / `_keysPressed` / `_keysReleased`
@@ -853,40 +1047,54 @@ export class StandaloneGame {
     // so `if g.key_w:`, `key_down("w")`, `key_pressed()`, `key_released()`
     // ALL silently returned false in exported games, AND the keydown
     // handler fired `event_key` on every auto-repeat tick.
-    window.addEventListener("keydown", (event) => {
-      const key = normalizeKey(event.key);
-      const g = this.state.globals;
-      // Initialise maps lazily so accidental reads before first input
-      // don't throw on `.w` access.
-      if (!g._keysDown) g._keysDown = {};
-      g._keysDown[key] = true;
-      this.state.keyboard[key] = true;
-      g[`key_${key}`] = true;
-      g._lastKeyName = key;
-      g._lastKeyRaw = event.key; // previously missing → `g.key_raw` was always "".
-      g._lastKeyType = "down";
-      // Mirror editor's `!wasDown && !e.repeat` guard so `on key("down", ...)`
-      // does not spam while the user holds a key (auto-repeat fires
-      // event_key at ~30Hz on most OSes — every frame in some browsers).
-      if (event.repeat) return;
-      if (!g._keysPressed) g._keysPressed = {};
-      g._keysPressed[key] = true;
-      this.executeEvent("event_key");
-    });
-    window.addEventListener("keyup", (event) => {
-      const key = normalizeKey(event.key);
-      const g = this.state.globals;
-      if (g._keysDown) g._keysDown[key] = false;
-      this.state.keyboard[key] = false;
-      g[`key_${key}`] = false;
-      g._lastKeyName = key;
-      g._lastKeyRaw = event.key;
-      g._lastKeyType = "up";
-      // Editor tracks edge-released keys (cleared each frame at :2947).
-      if (!g._keysReleased) g._keysReleased = {};
-      g._keysReleased[key] = true;
-      this.executeEvent("event_key");
-    });
+    this.addTrackedListener(
+      window,
+      "keydown",
+      ((event: KeyboardEvent) => {
+        if (!this.state.running) return;
+        const key = normalizeKey(event.key);
+        const g = this.state.globals;
+        // Initialise maps lazily so accidental reads before first input
+        // don't throw on `.w` access.
+        if (!g._keysDown) g._keysDown = {};
+        g._keysDown[key] = true;
+        this.state.keyboard[key] = true;
+        g[`key_${key}`] = true;
+        g._lastKeyName = key;
+        g._lastKeyRaw = event.key; // previously missing → `g.key_raw` was always "".
+        g._lastKeyType = "down";
+        // Mirror editor's `!wasDown && !e.repeat` guard so `on key("down", ...)`
+        // does not spam while the user holds a key (auto-repeat fires
+        // event_key at ~30Hz on most OSes — every frame in some browsers).
+        if (event.repeat) return;
+        if (!g._keysPressed) g._keysPressed = {};
+        g._keysPressed[key] = true;
+        this.executeEvent("event_key");
+      }) as EventListener,
+      undefined,
+      this.inputCleanup
+    );
+    this.addTrackedListener(
+      window,
+      "keyup",
+      ((event: KeyboardEvent) => {
+        if (!this.state.running) return;
+        const key = normalizeKey(event.key);
+        const g = this.state.globals;
+        if (g._keysDown) g._keysDown[key] = false;
+        this.state.keyboard[key] = false;
+        g[`key_${key}`] = false;
+        g._lastKeyName = key;
+        g._lastKeyRaw = event.key;
+        g._lastKeyType = "up";
+        // Editor tracks edge-released keys (cleared each frame at :2947).
+        if (!g._keysReleased) g._keysReleased = {};
+        g._keysReleased[key] = true;
+        this.executeEvent("event_key");
+      }) as EventListener,
+      undefined,
+      this.inputCleanup
+    );
 
     // FIX (TOUCHSCREEN): Multi-touch support + pointer capture.
     // Previously:
@@ -920,6 +1128,7 @@ export class StandaloneGame {
     // + (if targetObject) event_obj_touch + scroll drag setup.
 
     const processPointerMove = (event: PointerEvent) => {
+      if (!this.state.running) return;
       // Only process if THIS pointer is actively down (tracked in map).
       if (!this.activePointers.has(event.pointerId)) return;
       // Scroll drag takes priority over screen-touch during a drag.
@@ -960,6 +1169,7 @@ export class StandaloneGame {
     };
 
     const processPointerUp = (event: PointerEvent) => {
+      if (!this.state.running) return;
       if (!this.activePointers.has(event.pointerId)) return;
       this.scrollDrag = null;
       this.setPointerGlobals(event, "up");
@@ -1011,6 +1221,7 @@ export class StandaloneGame {
     // any object). This fires event_screen_touch but NOT event_obj_touch
     // (no object was clicked).
     const processStagePointerDown = (event: PointerEvent) => {
+      if (!this.state.running) return;
       try { this.stage.setPointerCapture(event.pointerId); } catch {}
       const point = this.setPointerGlobals(event, "down");
       this.activePointers.set(event.pointerId, point);
@@ -1019,20 +1230,21 @@ export class StandaloneGame {
       this.executeEvent("event_screen_touch");
     };
 
-    this.stage.addEventListener("pointerdown", processStagePointerDown);
-    this.stage.addEventListener("pointermove", processPointerMove);
+    this.addTrackedListener(this.stage, "pointerdown", processStagePointerDown as EventListener, undefined, this.inputCleanup);
+    this.addTrackedListener(this.stage, "pointermove", processPointerMove as EventListener, undefined, this.inputCleanup);
     // FIX: Listen on window for up/cancel — ensures release fires even if
     // finger swiped off stage bounds (common on mobile).
-    window.addEventListener("pointerup", processPointerUp);
-    window.addEventListener("pointercancel", processPointerUp);
+    this.addTrackedListener(window, "pointerup", processPointerUp as EventListener, undefined, this.inputCleanup);
+    this.addTrackedListener(window, "pointercancel", processPointerUp as EventListener, undefined, this.inputCleanup);
 
     // FIX: Prevent default touch behaviors on the whole document so the
     // game doesn't get interrupted by browser gestures (scroll, pinch-zoom,
     // double-tap zoom, long-press menu).
-    document.addEventListener("touchstart", (e) => e.preventDefault(), { passive: false });
-    document.addEventListener("touchmove", (e) => e.preventDefault(), { passive: false });
-    document.addEventListener("gesturestart", (e) => e.preventDefault()); // Safari iOS pinch
-    document.addEventListener("contextmenu", (e) => e.preventDefault()); // long-press menu
+    const preventTouch = (e: Event) => e.preventDefault();
+    this.addTrackedListener(document, "touchstart", preventTouch, { passive: false }, this.inputCleanup);
+    this.addTrackedListener(document, "touchmove", preventTouch, { passive: false }, this.inputCleanup);
+    this.addTrackedListener(document, "gesturestart", preventTouch, undefined, this.inputCleanup); // Safari iOS pinch
+    this.addTrackedListener(document, "contextmenu", preventTouch, undefined, this.inputCleanup); // long-press menu
   }
 
   /**
@@ -1499,8 +1711,13 @@ export class StandaloneGame {
       // this is belt-and-braces).
       this.log(`tick error: ${err instanceof Error ? err.message : String(err)}`, "error");
     } finally {
-      // FIX (CRITICAL): Always schedule next frame, even if tick threw.
-      this.frame = requestAnimationFrame((nextTime) => this.tick(nextTime));
+      // Only reschedule while the game is still running — prevents zombie
+      // loops if stop() ran inside runTick() or an event callback.
+      if (this.state.running && !this.stopped) {
+        this.frame = requestAnimationFrame((nextTime) => this.tick(nextTime));
+      } else {
+        this.frame = 0;
+      }
     }
   }
 
@@ -1598,6 +1815,22 @@ export class StandaloneGame {
     // sides will share this code path and any built-in execution
     // optimisation lands in one place.
     return getOrCompileProgram(this.programCache, script);
+  }
+
+  private fireUIEvent(
+    eventType: "event_ui_change" | "event_ui_submit" | "event_ui_focus" | "event_ui_blur",
+    controlObj: any,
+    value?: string | boolean,
+  ) {
+    this.state.globals._eventTargetName = controlObj.name;
+    this.state.globals._eventTargetId = controlObj.id;
+    this.state.globals.event_target_name = controlObj.name;
+    this.state.globals.event_target_id = controlObj.id;
+    this.state.globals.ui_event_value = value ?? controlObj.uiControl?.value ?? null;
+    // Pass 1: unnamed handlers on the control itself (and its script-only children)
+    this.executeEvent(eventType, undefined, controlObj.id);
+    // Pass 2: named handlers (`on ui_change("control_name"):`) anywhere
+    this.executeEvent(eventType, controlObj.name, undefined);
   }
 
   private executeEvent(eventType: string, targetName?: string, targetObjectId?: string) {
@@ -1705,6 +1938,8 @@ export class StandaloneGame {
       this.messages.style.color = type === "error" ? "#fecaca" : "#fecaca";
       clearTimeout(this._msgTimer);
       this._msgTimer = setTimeout(() => {
+        this._msgTimer = 0;
+        if (!this.state.running) return;
         this.messages.textContent = "";
         this.messages.style.display = "none";
       }, 5000) as any;
@@ -1716,7 +1951,6 @@ export class StandaloneGame {
   private _msgTimer: any = 0;
 
   private render() {
-    this.worldLayer.replaceChildren();
     const logicalW = this.logicalSize.w;
     const logicalH = this.logicalSize.h;
     const cam = this.state.camera;
@@ -1841,6 +2075,8 @@ export class StandaloneGame {
     const orderedItems = flatAll;
 
     const tilemapSeen = new Set<string>();
+    const uiSeen = new Set<string>();
+    const keptWraps = new Set<Element>();
     for (const item of orderedItems) {
       const object = item.obj;
       const rawTransform = object.transform || {};
@@ -1874,8 +2110,29 @@ export class StandaloneGame {
       // Wrapper — zero-size stacking-context container at screen position.
       // Editor uses absolute + marginLeft/-marginTop for centering. We use
       // the same pattern so positions match exactly.
-      const wrap = document.createElement("div");
-      wrap.className = "applet-group";
+      // Reuse existing wrapper/control nodes for UI controls so focused inputs
+      // are never detached or blurred during continuous frame renders.
+      const ui = object.uiControl;
+      const uiOptionsKey = ui
+        ? JSON.stringify([
+            ui.kind,
+            String(ui.label || ""),
+            Array.isArray(ui.options) ? ui.options.map((o: any) => [String(o.value), String(o.label)]) : [],
+          ])
+        : "";
+      let cachedUi = ui ? this.uiControlCache.get(object.id) : undefined;
+      const reusedUiWrap = !!(cachedUi && cachedUi.kind === ui.kind && cachedUi.optionsKey === uiOptionsKey);
+      if (reusedUiWrap && cachedUi) {
+        cachedUi.currentObj = object;
+        cachedUi.currentUi = ui;
+        for (const ch of Array.from(cachedUi.wrap.children)) {
+          if (ch !== cachedUi.control) ch.remove();
+        }
+      } else {
+        cachedUi = undefined;
+      }
+      const wrap = reusedUiWrap ? this.uiControlCache.get(object.id)!.wrap : document.createElement("div");
+      if (!reusedUiWrap) wrap.className = "applet-group";
       wrap.style.position = "absolute";
       wrap.style.left = `${screenX}px`;
       wrap.style.top = `${screenY}px`;
@@ -1919,7 +2176,7 @@ export class StandaloneGame {
 
       // Clip-path — computed by walking parent chain (matches editor).
       const clipPath = computeClipPath(item);
-      if (clipPath) wrap.style.clipPath = clipPath;
+      wrap.style.clipPath = clipPath || "";
 
       // TILEMAP (v1.6.1): viewport culling + LRU kanvas + animasi petak.
       if (object.type === "tilemap" && object.tilemap) {
@@ -1943,78 +2200,187 @@ export class StandaloneGame {
       }
 
       // Raw UI primitive controls share the authored config used by the editor.
-      const ui = object.uiControl;
       if (ui) {
+        uiSeen.add(object.id);
         const uiNum = (raw: unknown, fallback: number) =>
           raw === "" || raw == null || !Number.isFinite(Number(raw)) ? fallback : Number(raw);
-        const cornerRadius = Math.max(0, uiNum(ui.cornerRadius, 4));
-        const borderWidth = Math.max(0, uiNum(ui.borderWidth, 1));
-        const padding = Math.max(0, uiNum(ui.padding, 8));
-        const fontSize = Math.max(1, uiNum(ui.fontSize, 14));
-        const control = document.createElement("div");
-        control.style.position = "absolute";
-        control.style.inset = "0";
-        control.style.boxSizing = "border-box";
-        control.style.display = "flex";
-        control.style.alignItems = "center";
-        control.style.justifyContent = "center";
-        control.style.gap = `${Math.max(0, uiNum(ui.contentGap, 8))}px`;
-        control.style.padding = `${padding}px`;
-        control.style.background = ui.backgroundColor || "#292929";
-        control.style.color = ui.textColor || "#ffffff";
-        control.style.border = `${borderWidth}px solid ${ui.borderColor || "#555555"}`;
-        control.style.borderRadius = `${cornerRadius}px`;
-        control.style.opacity = String(Math.max(0, Math.min(1, uiNum(ui.opacity, 1))));
-        control.style.font = `${fontSize}px ${ui.fontFamily || "sans-serif"}`;
-        control.style.fontWeight = String(ui.fontWeight || "400");
-        control.style.textAlign = ui.textAlign || "center";
-        control.style.overflow = "visible";
-        const stopUIEvent = (event: Event) => event.stopPropagation();
-        ["pointerdown", "pointerup", "click", "keydown", "keyup"].forEach((name) => control.addEventListener(name, stopUIEvent));
-        const opts = Array.isArray(ui.options) ? ui.options : [];
-        if (ui.kind === "text_input") {
-          const input = document.createElement("input"); input.type = "text"; input.value = String(ui.value ?? ""); input.placeholder = String(ui.placeholder || "");
-          input.disabled = !!ui.disabled; input.setAttribute("aria-label", ui.label || "Text input");
-          input.style.cssText = `width:100%;height:100%;box-sizing:border-box;background:transparent;border:0;outline:0;color:${ui.textColor || "#fff"};font:inherit;text-align:${ui.textAlign || "center"}`;
-          (input.style as any).setProperty("--placeholder-color", ui.placeholderColor || ui.textColor || "#999");
-          input.className = "sweetforge-ui-input"; input.addEventListener("input", () => { ui.value = input.value; }); control.appendChild(input);
-        } else if (ui.kind === "dropdown") {
-          const select = document.createElement("select"); select.disabled = !!ui.disabled; select.setAttribute("aria-label", ui.label || "Dropdown");
-          select.style.cssText = `width:100%;height:100%;box-sizing:border-box;background:${ui.menuBackgroundColor || ui.backgroundColor || "#292929"};color:${ui.menuTextColor || ui.textColor || "#fff"};border:0;font:inherit;text-align:${ui.textAlign || "left"}`;
-          for (const option of opts) { const opt = document.createElement("option"); opt.value = String(option.value); opt.textContent = String(option.label); opt.style.background = ui.menuBackgroundColor || "#292929"; opt.style.color = ui.menuTextColor || "#fff"; select.appendChild(opt); }
-          select.value = String(ui.value ?? opts[0]?.value ?? ""); select.addEventListener("change", () => { ui.value = select.value; }); control.appendChild(select);
-        } else if (ui.kind === "toggle") {
-          const toggleWidth = Math.max(0, uiNum(ui.toggleWidth, 34));
-          const toggleHeight = Math.max(0, uiNum(ui.toggleHeight, 20));
-          const knobSize = Math.max(0, uiNum(ui.toggleKnobSize, 16));
-          const toggleInset = Math.max(0, uiNum(ui.toggleInset, 2));
-          const toggleRadius = Math.max(0, uiNum(ui.toggleRadius, 99));
-          if (ui.label) { const label = document.createElement("span"); label.textContent = String(ui.label); label.style.flex = "1"; label.style.minWidth = "0"; label.style.textAlign = ui.textAlign || "left"; control.appendChild(label); }
-          const button = document.createElement("button"); button.type = "button"; button.disabled = !!ui.disabled; button.setAttribute("role", "switch");
-          let checked = !!ui.value;
-          button.style.cssText = `box-sizing:border-box;display:flex;align-items:center;flex:none;width:${toggleWidth}px;height:${toggleHeight}px;padding:${toggleInset}px;border:0;border-radius:${toggleRadius}px;cursor:${ui.disabled ? "default" : "pointer"}`;
-          const knob = document.createElement("span");
-          knob.style.cssText = `display:block;flex:none;width:${knobSize}px;height:${knobSize}px;border-radius:${toggleRadius}px;background:${ui.knobColor || ui.textColor || "#fff"};transition:transform 120ms`;
-          const paint = () => { button.style.background = checked ? ui.accentColor || "#4a90e2" : ui.disabledColor || "#777"; knob.style.transform = checked ? `translateX(${Math.max(0, toggleWidth - knobSize - 2 * toggleInset)}px)` : "translateX(0)"; button.setAttribute("aria-checked", String(checked)); };
-          button.appendChild(knob); button.addEventListener("click", () => { checked = !checked; ui.value = checked; paint(); }); paint(); control.appendChild(button);
-        } else if (ui.kind === "tab") {
-          let current = String(ui.value ?? opts[0]?.value ?? "");
-          control.style.padding = "2px";
-          const tabIndicatorSize = Math.max(0, uiNum(ui.tabIndicatorSize, 2));
-          const tabButtons: Array<{ button: HTMLButtonElement; value: string }> = [];
-          const paintTabs = () => { for (const entry of tabButtons) { const active = entry.value === current;
-            entry.button.setAttribute("aria-selected", String(active));
-            entry.button.style.borderBottom = `${tabIndicatorSize}px solid ${active ? ui.accentColor || "#4a90e2" : "transparent"}`;
-            entry.button.style.background = active ? ui.activeColor || ui.backgroundColor || "#292929" : "transparent";
-          } };
-          for (const option of opts) { const button = document.createElement("button"); button.type = "button"; button.textContent = String(option.label); button.disabled = !!ui.disabled;
-            button.setAttribute("role", "tab"); button.style.cssText = `flex:1;height:100%;padding:0 ${padding}px;border:0;border-radius:${Math.max(0, cornerRadius - 2)}px;color:${ui.textColor || "#fff"};font:inherit;text-align:${ui.textAlign || "center"};cursor:${ui.disabled ? "default" : "pointer"}`;
-            tabButtons.push({ button, value: String(option.value) }); button.addEventListener("click", () => { current = String(option.value); ui.value = current; paintTabs(); }); control.appendChild(button); }
-          paintTabs();
-        } else if (ui.kind === "tooltip") {
-          const tip = document.createElement("span"); tip.textContent = String(ui.label || ui.placeholder || "?"); tip.title = String(ui.placeholder || ui.label || ""); tip.style.cursor = "help"; control.appendChild(tip);
+        const applyControlBoxStyle = (ctrlEl: HTMLDivElement, cfg: any) => {
+          const cornerRadius = Math.max(0, uiNum(cfg.cornerRadius, 4));
+          const borderWidth = Math.max(0, uiNum(cfg.borderWidth, 1));
+          const padding = Math.max(0, uiNum(cfg.padding, 8));
+          const fontSize = Math.max(1, uiNum(cfg.fontSize, 14));
+          ctrlEl.style.position = "absolute";
+          ctrlEl.style.inset = "0";
+          ctrlEl.style.boxSizing = "border-box";
+          ctrlEl.style.display = "flex";
+          ctrlEl.style.alignItems = "center";
+          ctrlEl.style.justifyContent = "center";
+          ctrlEl.style.gap = `${Math.max(0, uiNum(cfg.contentGap, 8))}px`;
+          ctrlEl.style.padding = cfg.kind === "tab" ? "2px" : `${padding}px`;
+          ctrlEl.style.background = cfg.backgroundColor || "#292929";
+          ctrlEl.style.color = cfg.textColor || "#ffffff";
+          ctrlEl.style.border = `${borderWidth}px solid ${cfg.borderColor || "#555555"}`;
+          ctrlEl.style.borderRadius = `${cornerRadius}px`;
+          ctrlEl.style.opacity = String(Math.max(0, Math.min(1, uiNum(cfg.opacity, 1))));
+          ctrlEl.style.font = `${fontSize}px ${cfg.fontFamily || "sans-serif"}`;
+          ctrlEl.style.fontWeight = String(cfg.fontWeight || "400");
+          ctrlEl.style.textAlign = cfg.textAlign || "center";
+          ctrlEl.style.overflow = "visible";
+        };
+        if (cachedUi) {
+          cachedUi.update(ui);
+        } else {
+          const control = document.createElement("div");
+          applyControlBoxStyle(control, ui);
+          const stopUIEvent = (event: Event) => event.stopPropagation();
+          ["pointerdown", "pointerup", "click", "keydown", "keyup"].forEach((name) => control.addEventListener(name, stopUIEvent));
+          const entry = {
+            wrap,
+            control,
+            kind: ui.kind,
+            optionsKey: uiOptionsKey,
+            currentObj: object,
+            currentUi: ui,
+            update: (_cfg: any) => {},
+          };
+          const fireUI = (eventType: "event_ui_change" | "event_ui_submit" | "event_ui_focus" | "event_ui_blur", value?: string | boolean) => {
+            this.fireUIEvent(eventType, entry.currentObj, value);
+          };
+          const opts = Array.isArray(ui.options) ? ui.options : [];
+          if (ui.kind === "text_input") {
+            const input = document.createElement("input");
+            input.type = "text";
+            input.className = "sweetforge-ui-input";
+            input.value = String(ui.value ?? "");
+            input.addEventListener("input", () => { entry.currentUi.value = input.value; fireUI("event_ui_change", input.value); });
+            input.addEventListener("keydown", (e) => { if (e.key === "Enter") fireUI("event_ui_submit", input.value); });
+            input.addEventListener("focus", () => fireUI("event_ui_focus", input.value));
+            input.addEventListener("blur", () => fireUI("event_ui_blur", input.value));
+            control.appendChild(input);
+            entry.update = (cfg: any) => {
+              applyControlBoxStyle(control, cfg);
+              const nextVal = String(cfg.value ?? "");
+              if (input.value !== nextVal) input.value = nextVal;
+              input.placeholder = String(cfg.placeholder || "");
+              input.disabled = !!cfg.disabled;
+              input.setAttribute("aria-label", cfg.label || "Text input");
+              input.style.cssText = `width:100%;height:100%;box-sizing:border-box;background:transparent;border:0;outline:0;color:${cfg.textColor || "#fff"};font:inherit;text-align:${cfg.textAlign || "center"}`;
+              (input.style as any).setProperty("--placeholder-color", cfg.placeholderColor || cfg.textColor || "#999");
+            };
+          } else if (ui.kind === "dropdown") {
+            const select = document.createElement("select");
+            const optEls: HTMLOptionElement[] = [];
+            for (const option of opts) {
+              const opt = document.createElement("option");
+              opt.value = String(option.value);
+              opt.textContent = String(option.label);
+              select.appendChild(opt);
+              optEls.push(opt);
+            }
+            select.value = String(ui.value ?? opts[0]?.value ?? "");
+            select.addEventListener("change", () => { entry.currentUi.value = select.value; fireUI("event_ui_change", select.value); });
+            select.addEventListener("focus", () => fireUI("event_ui_focus", select.value));
+            select.addEventListener("blur", () => fireUI("event_ui_blur", select.value));
+            control.appendChild(select);
+            entry.update = (cfg: any) => {
+              applyControlBoxStyle(control, cfg);
+              select.disabled = !!cfg.disabled;
+              select.setAttribute("aria-label", cfg.label || "Dropdown");
+              select.style.cssText = `width:100%;height:100%;box-sizing:border-box;background:${cfg.menuBackgroundColor || cfg.backgroundColor || "#292929"};color:${cfg.menuTextColor || cfg.textColor || "#fff"};border:0;font:inherit;text-align:${cfg.textAlign || "left"}`;
+              for (const opt of optEls) {
+                opt.style.background = cfg.menuBackgroundColor || "#292929";
+                opt.style.color = cfg.menuTextColor || "#fff";
+              }
+              const nextVal = String(cfg.value ?? opts[0]?.value ?? "");
+              if (select.value !== nextVal) select.value = nextVal;
+            };
+          } else if (ui.kind === "toggle") {
+            const label = ui.label ? document.createElement("span") : null;
+            if (label) {
+              label.textContent = String(ui.label);
+              label.style.flex = "1";
+              label.style.minWidth = "0";
+              control.appendChild(label);
+            }
+            const button = document.createElement("button");
+            button.type = "button";
+            button.setAttribute("role", "switch");
+            const knob = document.createElement("span");
+            button.appendChild(knob);
+            const paint = (cfg: any) => {
+              const toggleWidth = Math.max(0, uiNum(cfg.toggleWidth, 34));
+              const toggleHeight = Math.max(0, uiNum(cfg.toggleHeight, 20));
+              const knobSize = Math.max(0, uiNum(cfg.toggleKnobSize, 16));
+              const toggleInset = Math.max(0, uiNum(cfg.toggleInset, 2));
+              const toggleRadius = Math.max(0, uiNum(cfg.toggleRadius, 99));
+              const checked = !!cfg.value;
+              if (label) label.style.textAlign = cfg.textAlign || "left";
+              button.disabled = !!cfg.disabled;
+              button.style.cssText = `box-sizing:border-box;display:flex;align-items:center;flex:none;width:${toggleWidth}px;height:${toggleHeight}px;padding:${toggleInset}px;border:0;border-radius:${toggleRadius}px;cursor:${cfg.disabled ? "default" : "pointer"};background:${checked ? cfg.accentColor || "#4a90e2" : cfg.disabledColor || "#777"}`;
+              knob.style.cssText = `display:block;flex:none;width:${knobSize}px;height:${knobSize}px;border-radius:${toggleRadius}px;background:${cfg.knobColor || cfg.textColor || "#fff"};transition:transform 120ms;transform:${checked ? `translateX(${Math.max(0, toggleWidth - knobSize - 2 * toggleInset)}px)` : "translateX(0)"}`;
+              button.setAttribute("aria-checked", String(checked));
+            };
+            button.addEventListener("click", () => {
+              const next = !entry.currentUi.value;
+              entry.currentUi.value = next;
+              paint(entry.currentUi);
+              fireUI("event_ui_change", next);
+            });
+            button.addEventListener("focus", () => fireUI("event_ui_focus", !!entry.currentUi.value));
+            button.addEventListener("blur", () => fireUI("event_ui_blur", !!entry.currentUi.value));
+            control.appendChild(button);
+            entry.update = (cfg: any) => {
+              applyControlBoxStyle(control, cfg);
+              paint(cfg);
+            };
+          } else if (ui.kind === "tab") {
+            const tabButtons: Array<{ button: HTMLButtonElement; value: string }> = [];
+            const paintTabs = (cfg: any) => {
+              const padding = Math.max(0, uiNum(cfg.padding, 8));
+              const cornerRadius = Math.max(0, uiNum(cfg.cornerRadius, 4));
+              const tabIndicatorSize = Math.max(0, uiNum(cfg.tabIndicatorSize, 2));
+              const current = String(cfg.value ?? opts[0]?.value ?? "");
+              for (const tb of tabButtons) {
+                const active = tb.value === current;
+                tb.button.disabled = !!cfg.disabled;
+                tb.button.setAttribute("aria-selected", String(active));
+                tb.button.style.cssText = `flex:1;height:100%;padding:0 ${padding}px;border:0;border-radius:${Math.max(0, cornerRadius - 2)}px;color:${cfg.textColor || "#fff"};font:inherit;text-align:${cfg.textAlign || "center"};cursor:${cfg.disabled ? "default" : "pointer"};border-bottom:${tabIndicatorSize}px solid ${active ? cfg.accentColor || "#4a90e2" : "transparent"};background:${active ? cfg.activeColor || cfg.backgroundColor || "#292929" : "transparent"}`;
+              }
+            };
+            for (const option of opts) {
+              const button = document.createElement("button");
+              button.type = "button";
+              button.textContent = String(option.label);
+              button.setAttribute("role", "tab");
+              const val = String(option.value);
+              tabButtons.push({ button, value: val });
+              button.addEventListener("click", () => {
+                entry.currentUi.value = val;
+                paintTabs(entry.currentUi);
+                fireUI("event_ui_change", val);
+              });
+              button.addEventListener("focus", () => fireUI("event_ui_focus", String(entry.currentUi.value ?? opts[0]?.value ?? "")));
+              button.addEventListener("blur", () => fireUI("event_ui_blur", String(entry.currentUi.value ?? opts[0]?.value ?? "")));
+              control.appendChild(button);
+            }
+            entry.update = (cfg: any) => {
+              applyControlBoxStyle(control, cfg);
+              paintTabs(cfg);
+            };
+          } else if (ui.kind === "tooltip") {
+            const tip = document.createElement("span");
+            tip.style.cursor = "help";
+            control.appendChild(tip);
+            entry.update = (cfg: any) => {
+              applyControlBoxStyle(control, cfg);
+              tip.textContent = String(cfg.label || cfg.placeholder || "?");
+              tip.title = String(cfg.placeholder || cfg.label || "");
+            };
+          }
+          entry.update(ui);
+          wrap.appendChild(control);
+          this.uiControlCache.set(object.id, entry);
         }
-        wrap.appendChild(control);
       }
 
       // Sprite layer (separate from text so opacity dims only the sprite).
@@ -2140,51 +2506,64 @@ export class StandaloneGame {
       // z-index, so the clicked wrap IS the correct target. No manual AABB
       // math needed. This is the SAME approach the editor's RunPreview.tsx
       // uses (per-object React onPointerDown).
-      wrap.style.pointerEvents = "auto";
-      wrap.addEventListener("pointerdown", (event: PointerEvent) => {
-        this.handlePointerDown(event, object);
-      });
-      // FIX (TOUCH UP): Also attach pointerup listener so `on touch_up:`
-      // scripts fire on release. The pointerup fires on the wrap that
-      // received the pointerdown (browser keeps delivering events to the
-      // original target while pointer is captured).
-      wrap.addEventListener("pointerup", (event: PointerEvent) => {
-        this.handlePointerUp(event, object);
-      });
-      // FIX (JUMP FLY BUG): pointercancel (gesture browser / WebView) mesti
-      // dianggap relepas juga — tanpa ini, g.jump dsb. kekal True selamanya
-      // bila pointerup hilang digantikan cancel.
-      wrap.addEventListener("pointercancel", (event: PointerEvent) => {
-        this.handlePointerUp(event, object);
-      });
-      // FIX (TOUCH MOVE PARITY): Attach pointermove listener — mirror the
-      // editor's RunPreview.tsx:1016-1025 per-wrapper onPointerMove (which
-      // fires `event_obj_touch` with touchType="move" while the pointer is
-      // over the wrap). Without this, scripts using `on obj_touch("move")`
-      // never fire in exported games (the previous runtime only fired
-      // event_screen_touch on stage-level pointermove).
-      // Calls stopPropagation to prevent the stage-level
-      // processPointerMove from also firing for the same move, which
-      // would double-dispatch event_screen_touch / event_obj_touch.
-      wrap.addEventListener("pointermove", (event: PointerEvent) => {
-        try { event.stopPropagation(); } catch {}
-        try { event.preventDefault(); } catch {}
-        const point = this.setPointerGlobals(event, "move");
-        const prev = this.activePointers.get(event.pointerId);
-        this.activePointers.set(event.pointerId, {
-          x: point.x,
-          y: point.y,
-          targetObjectId: prev?.targetObjectId ?? object?.id ?? null,
+      if (!reusedUiWrap) {
+        wrap.style.pointerEvents = "auto";
+        const getEvtObj = () => (ui ? this.uiControlCache.get(object.id)?.currentObj || object : object);
+        wrap.addEventListener("pointerdown", (event: PointerEvent) => {
+          this.handlePointerDown(event, getEvtObj());
         });
-        // Fire event_obj_touch with touchType="move" (set by
-        // setPointerGlobals above to globals._lastTouchType="move") on
-        // this specific wrap's object — same as editor's `child.id`
-        // dispatch. Per-wrap events are inherently throttled to the
-        // browser's native hit-testing, no manual RAF coalesce needed.
-        this.executeEvent("event_obj_touch", object.name || "", object.id);
-      });
-
-      this.worldLayer.appendChild(wrap);
+        // FIX (TOUCH UP): Also attach pointerup listener so `on touch_up:`
+        // scripts fire on release. The pointerup fires on the wrap that
+        // received the pointerdown (browser keeps delivering events to the
+        // original target while pointer is captured).
+        wrap.addEventListener("pointerup", (event: PointerEvent) => {
+          this.handlePointerUp(event, getEvtObj());
+        });
+        // FIX (JUMP FLY BUG): pointercancel (gesture browser / WebView) mesti
+        // dianggap relepas juga — tanpa ini, g.jump dsb. kekal True selamanya
+        // bila pointerup hilang digantikan cancel.
+        wrap.addEventListener("pointercancel", (event: PointerEvent) => {
+          this.handlePointerUp(event, getEvtObj());
+        });
+        // FIX (TOUCH MOVE PARITY): Attach pointermove listener — mirror the
+        // editor's RunPreview.tsx:1016-1025 per-wrapper onPointerMove (which
+        // fires `event_obj_touch` with touchType="move" while the pointer is
+        // over the wrap). Without this, scripts using `on obj_touch("move")`
+        // never fire in exported games (the previous runtime only fired
+        // event_screen_touch on stage-level pointermove).
+        // Calls stopPropagation to prevent the stage-level
+        // processPointerMove from also firing for the same move, which
+        // would double-dispatch event_screen_touch / event_obj_touch.
+        wrap.addEventListener("pointermove", (event: PointerEvent) => {
+          const targetObj = getEvtObj();
+          try { event.stopPropagation(); } catch {}
+          try { event.preventDefault(); } catch {}
+          const point = this.setPointerGlobals(event, "move");
+          const prev = this.activePointers.get(event.pointerId);
+          this.activePointers.set(event.pointerId, {
+            x: point.x,
+            y: point.y,
+            targetObjectId: prev?.targetObjectId ?? targetObj?.id ?? null,
+          });
+          // Fire event_obj_touch with touchType="move" (set by
+          // setPointerGlobals above to globals._lastTouchType="move") on
+          // this specific wrap's object — same as editor's `child.id`
+          // dispatch. Per-wrap events are inherently throttled to the
+          // browser's native hit-testing, no manual RAF coalesce needed.
+          this.executeEvent("event_obj_touch", targetObj.name || "", targetObj.id);
+        });
+        this.worldLayer.appendChild(wrap);
+      }
+      keptWraps.add(wrap);
+    }
+    // Remove stale non-UI wraps and destroyed/hidden UI controls without detaching active ones.
+    for (const child of Array.from(this.worldLayer.children)) {
+      if (!keptWraps.has(child)) child.remove();
+    }
+    if (this.uiControlCache.size > uiSeen.size) {
+      for (const id of Array.from(this.uiControlCache.keys())) {
+        if (!uiSeen.has(id)) this.uiControlCache.delete(id);
+      }
     }
     // Tilemap yang sudah tiada (dimusnahkan / tukar scene) → lepaskan kanvas.
     if (this.tilemapRenderers.size > tilemapSeen.size) {

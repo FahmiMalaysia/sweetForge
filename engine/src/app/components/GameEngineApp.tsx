@@ -68,6 +68,8 @@ import { cn, generateId, dedupeObjectIds, DUMMY_COLORS, genUniqueId } from "@/li
 import { t, tf, useLanguage } from "@/lib/i18n";
 import { createChildObject, addChildToParent, removeChildFromParent, removeObjectFromTree, updateObjectInTree, addChildToTree, findByIdInTree, flattenWithWorldTransform, computeParallaxFactors, rotateOffsetDeg, childLocalFromWorld } from "@/lib/childUtils";
 import { ensureBox2DReady, resetPhysicsWorld } from "@/lib/physicsWorld";
+import { drainEngineDiagnostics } from "@/lib/errorReporter";
+import { getInspectorField } from "@/lib/propertySchemaRegistry";
 import {
   runTick,
   advanceAnimationsInState,
@@ -1121,20 +1123,38 @@ export default function GameEngineApp({ project, onBack, playOnly = false }: { p
   const touchTracker = useRef<
     Record<string, { lastTap: number; holdTimer: any }>
   >({});
-  const runStateRef = useRef({
+  const createEmptyRunState = (stopped = false) => ({
     globals: {} as Record<string, any>,
     globalRAM: {} as Record<string, any>,
     locals: {} as Record<string, Record<string, any>>,
     objects: [] as RenderObject[],
     inactiveObjects: [] as RenderObject[],
     velocities: [] as { id: string; vx: number; vy: number; vrot?: number }[],
-    camera: { x: 0, y: 0, targetId: null as string | null, smooth: 0 },
+    camera: {
+      x: 0,
+      y: 0,
+      targetId: null as string | null,
+      smooth: 0,
+      offsetX: 0,
+      offsetY: 0,
+      deadzone: 0,
+      _shakeOffsetX: 0,
+      _shakeOffsetY: 0,
+    },
+    runtimeScenes: [] as any[],
+    activeSceneId: "",
+    pendingSceneLoad: null as any,
+    pendingSceneRef: null as any,
+    isChangingScene: false,
+    localization: undefined as any,
+    activeLocale: "",
+    storagePrefix: "",
     isPaused: false,
-    isStopped: false,
+    isStopped: stopped,
     runningScripts: new Set<string>(),
     // FIX (FPS=0 BUG): `running: true` required oleh shared kernel `runTick`.
     // Tanpa ni, tick return early dengan advanced=false → FPS stuck 0.
-    running: true,
+    running: !stopped,
     // CRASH SAFETY: Pre-init semua runtime fields yang downstream code expect.
     // Sebelum ni fields ni hanya di-set dalam handleRun → kalau ada code path
     // yang access sebelum Run, crash dengan "undefined is not iterable" etc.
@@ -1144,8 +1164,11 @@ export default function GameEngineApp({ project, onBack, playOnly = false }: { p
     physicsContacts: [] as any[],
     physicsContactKeys: new Set<string>(),
     physicsContactMap: new Map<string, any>(),
+    physicsContactGrace: new Map<string, any>(),
     debugVars: {} as Record<string, any>,
+    createdIds: [] as string[],
     runtimeErrors: [] as any[],
+    prevErrorSig: "",
     _allObjectNames: [] as string[],
     _allSoundNames: [] as string[],
     anchorDeltaMap: new Map<string, any>(),
@@ -1154,7 +1177,11 @@ export default function GameEngineApp({ project, onBack, playOnly = false }: { p
     streamSceneQueue: [] as any[],
     loadingProgress: {} as Record<string, number>,
     streamCompleted: [] as any[],
+    streamSessionId: "",
   });
+  const runStateRef = useRef(createEmptyRunState(false));
+  const runBootTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const runSessionSeqRef = useRef(0);
   // Canvas Transform (Pan & Zoom)
   // INITIAL: center wrapper origin pada viewport. Fix bug "kotak tak keluar"
   // sebab kalau (50,50) origin di top-left → GAME VIEW box mostly off-screen.
@@ -2906,6 +2933,11 @@ const selectedObj = objects.find((o)=>o.id === selectedId) || null;
     const preRunSelectionRef = useRef<{ id: string | null; childId: string | null }>({ id: null, childId: null });
 
     const handleRun = async (mode)=>{
+        if (runBootTimerRef.current !== null) {
+            clearTimeout(runBootTimerRef.current);
+            runBootTimerRef.current = null;
+        }
+        const sessionSeq = ++runSessionSeqRef.current;
         // Warm up the Box2D C++ (WASM) physics module — non-blocking; the
         // first frames without it simply skip simulation until it arrives.
         void ensureBox2DReady();
@@ -3045,6 +3077,8 @@ const selectedObj = objects.find((o)=>o.id === selectedId) || null;
         } catch (e) {
             console.warn("Fullscreen/Orientation lock failed:", e);
         }
+        // Abort if Stop or a newer Run superseded this async startup while awaiting fullscreen/orientation.
+        if (runSessionSeqRef.current !== sessionSeq) return;
         setIsRuntimePaused(false);
         runStateRef.current = {
             globals: {
@@ -3087,6 +3121,8 @@ const selectedObj = objects.find((o)=>o.id === selectedId) || null;
             physicsContacts: [],
             // debugVars — untuk print_debug() function. Di-render di TOP console.
             debugVars: {},
+            createdIds: [],
+            prevErrorSig: "",
             // ERROR REPORTER — init fresh each Run. Wired into ctx via useScriptRunner.
             // _allObjectNames/_allSoundNames populate suggestions ("did you mean...").
             runtimeErrors: [],
@@ -3179,7 +3215,14 @@ const selectedObj = objects.find((o)=>o.id === selectedId) || null;
         // child of whatever was selected before run.
         preRunSelectionRef.current = { id: selectedId, childId: selectedChildId };
         selectRootObject(null);
-        setTimeout(()=>{
+        if (runBootTimerRef.current !== null) {
+            clearTimeout(runBootTimerRef.current);
+            runBootTimerRef.current = null;
+        }
+        runBootTimerRef.current = setTimeout(()=>{
+            runBootTimerRef.current = null;
+            // Ignore stale boot timer if Stop or a newer Run started before it fired.
+            if (runStateRef.current.isStopped || runSessionSeqRef.current !== sessionSeq) return;
             // __init__ jalan PERTAMA — top-level assignments (g.Obj = "player", dll)
             executeScripts("__init__");
             executeScripts("event_run");
@@ -3188,7 +3231,7 @@ const selectedObj = objects.find((o)=>o.id === selectedId) || null;
             // SPLASH RUN-PARITY: runtime playOnly dah siap boot — isyarat
             // "applet:ready" (event sama yang export runtime dispatch) supaya
             // SplashOverlay fade-out serentak dengan gelagat APK.
-            if (playOnly) {
+            if (playOnly && !runStateRef.current.isStopped && runSessionSeqRef.current === sessionSeq) {
                 try { (window as any).__APPLET_READY__ = true; } catch {}
                 try { window.dispatchEvent(new CustomEvent("applet:ready")); } catch {}
             }
@@ -3241,29 +3284,29 @@ const selectedObj = objects.find((o)=>o.id === selectedId) || null;
     };
 
     const handleStopRun = async ()=>{
+        const prevState = runStateRef.current as any;
+        // Invalidate any pending boot timer / async startup immediately so
+        // stale callbacks cannot re-enter after Stop.
+        runSessionSeqRef.current += 1;
+        if (runBootTimerRef.current !== null) {
+            clearTimeout(runBootTimerRef.current);
+            runBootTimerRef.current = null;
+        }
         // Give game scripts one final lifecycle notification while runtime data
-        // is still available, then release media/animation resources.
-        if (!runStateRef.current.isStopped) executeScripts("event_stop");
-        setRunSplashActive(false); // SPLASH RUN-PARITY: buang overlay jika masih ada
-        runStateRef.current.isStopped = true;
-        runStateRef.current.isPaused = false;
-        setIsRuntimePaused(false);
-        // FIX (RAF LEAK): Clear pending script tasks + running scripts.
-        // Sebelum ni, scriptTasksRef (pending wait() yields) + runningScripts Set
-        // (async visual-node tasks) tak di-clear bila Stop. Bila user Run semula,
-        // clearCompileCache() clear di Run start, TAPI antara Stop dan Run,
-        // async tasks masih jalan di background → CPU leak.
-        try {
-            scriptTasksRef.current = [];
-            (runStateRef.current as any).runningScripts = new Set();
-            (runStateRef.current as any).typewriters = {};
-            (runStateRef.current as any).runtimeErrors = [];
-            (runStateRef.current as any).physicsContacts = [];
-            (runStateRef.current as any).physicsContactKeys = new Set();
-            (runStateRef.current as any).physicsContactMap = new Map();
-            (runStateRef.current as any).physicsContactGrace = new Map();
-        } catch {}
-        const audioRegistry = (runStateRef.current as any).audioElements as Record<string, HTMLAudioElement[]> | undefined;
+        // is still available, then release media/physics/diagnostic/cache state.
+        if (!prevState.isStopped && prevState.running !== false) {
+            try { executeScripts("event_stop"); } catch {}
+        }
+        // Mark the previous state object stopped first so any in-flight async
+        // closure holding a reference to it immediately observes stop.
+        prevState.isStopped = true;
+        prevState.isPaused = false;
+        prevState.running = false;
+        prevState.streamSessionId = "";
+        prevState.runningScripts = new Set();
+
+        // Release audio resources owned by this Run session.
+        const audioRegistry = prevState.audioElements as Record<string, HTMLAudioElement[]> | undefined;
         if (audioRegistry) {
             const stopped = new Set<HTMLAudioElement>();
             Object.values(audioRegistry).flat().forEach((audio) => {
@@ -3271,10 +3314,23 @@ const selectedObj = objects.find((o)=>o.id === selectedId) || null;
                 stopped.add(audio);
                 try { audio.pause(); audio.currentTime = 0; } catch {}
             });
-            (runStateRef.current as any).audioElements = {};
+            prevState.audioElements = {};
         }
+
+        // Clear script tasks, compile cache, scene preload tasks, physics world,
+        // and engine diagnostics queue (never touching persistent localStorage).
+        scriptTasksRef.current = [];
+        try { clearCompileCache(); } catch {}
+        try { resetPhysicsWorld(); } catch { /* modul belum dimuat — tiada apa perlu direset */ }
+        try { drainEngineDiagnostics(); } catch {}
+
+        // Reset all temporary runtime state fields to a clean stopped shape.
+        runStateRef.current = createEmptyRunState(true);
         runDeviceSizeRef.current = null;
-        (runStateRef.current as any).anchorDeltaMap = new Map();
+        setRunSplashActive(false); // SPLASH RUN-PARITY: buang overlay jika masih ada
+        setIsRuntimePaused(false);
+        setRunObjects([]);
+        setRuntimeErrors([]);
 
         // PLAY-ONLY EXIT (anti-theft): When in playOnly mode (GameHub Play),
         // do NOT open the editor. Instead, call onBack() which posts
@@ -6630,18 +6686,28 @@ const selectedObj = objects.find((o)=>o.id === selectedId) || null;
                           </div>
                           {/* Rotation and Opacity */}
                           <div className="flex space-x-1">
-                            <DraggableNumber
-                              label="R"
-                              value={editTarget.transform.rot}
-                              onChange={(v) => updateTransform({ rot: v })}
-                              step={1}
-                            />
-                            <DraggableNumber
-                              label="O"
-                              value={editTarget.transform.opacity ?? 1}
-                              onChange={(v) => updateTransform({ opacity: Math.max(0, Math.min(1, v)) })}
-                              step={0.1}
-                            />
+                            {(() => {
+                              const rotMeta = getInspectorField("transform", "rot");
+                              const opMeta = getInspectorField("transform", "opacity");
+                              const opMin = opMeta.min ?? 0;
+                              const opMax = opMeta.max ?? 1;
+                              return (
+                                <>
+                                  <DraggableNumber
+                                    label={rotMeta.label}
+                                    value={editTarget.transform.rot}
+                                    onChange={(v) => updateTransform({ rot: v })}
+                                    step={rotMeta.step ?? 1}
+                                  />
+                                  <DraggableNumber
+                                    label={opMeta.label}
+                                    value={editTarget.transform.opacity ?? Number(opMeta.defaultValue ?? 1)}
+                                    onChange={(v) => updateTransform({ opacity: Math.max(opMin, Math.min(opMax, v)) })}
+                                    step={opMeta.step ?? 0.1}
+                                  />
+                                </>
+                              );
+                            })()}
                           </div>
                           {/* Z-Order — menentukan objek ni depan atau belakang.
                               Lebih besar = lebih depan (atas). Lebih kecil = belakang.
@@ -6858,19 +6924,18 @@ const selectedObj = objects.find((o)=>o.id === selectedId) || null;
                         </label>
                       ) : type === "number" ? (() => {
                         const raw = value ?? "";
-                        const num = raw === "" || !Number.isFinite(Number(raw)) ? 0 : Number(raw);
-                        const isOpacity = key === "opacity";
-                        const isSize = ["fontSize", "contentGap", "padding", "borderWidth", "toggleWidth", "toggleHeight", "toggleKnobSize", "toggleRadius", "toggleInset", "cornerRadius", "tabIndicatorSize"].includes(key);
+                        const meta = getInspectorField("uiControl", key);
+                        const num = raw === "" || !Number.isFinite(Number(raw)) ? Number(meta.defaultValue ?? 0) : Number(raw);
                         return (
                           <div key={key} className="min-w-0 w-full" title={label}>
                             <DraggableNumber
                               label={label}
                               value={num}
                               onChange={(v) => patch({ [key]: v })}
-                              step={isOpacity ? 0.1 : 1}
-                              precision={isOpacity ? 2 : undefined}
-                              min={isOpacity || isSize ? 0 : undefined}
-                              max={isOpacity ? 1 : undefined}
+                              step={meta.step ?? 1}
+                              precision={meta.precision}
+                              min={meta.min}
+                              max={meta.max}
                               emptyToZero
                             />
                           </div>
@@ -7005,32 +7070,42 @@ const selectedObj = objects.find((o)=>o.id === selectedId) || null;
 
                     {/* GRID OBJECT PROPERTIES — type="grid". Auto-layout children. */}
                     {editTarget.type === "grid" && (() => {
-                      const gr = (editTarget as any).grid || { columns: 3, cellW: 64, cellH: 64, gapX: 8, gapY: 8 };
+                      const colMeta = getInspectorField("grid", "columns");
+                      const cellWMeta = getInspectorField("grid", "cellW");
+                      const cellHMeta = getInspectorField("grid", "cellH");
+                      const gapXMeta = getInspectorField("grid", "gapX");
+                      const gapYMeta = getInspectorField("grid", "gapY");
+                      const alignMeta = getInspectorField("grid", "align");
+                      const gr = (editTarget as any).grid || {
+                        columns: Number(colMeta.defaultValue ?? 3),
+                        cellW: Number(cellWMeta.defaultValue ?? 64),
+                        cellH: Number(cellHMeta.defaultValue ?? 64),
+                        gapX: Number(gapXMeta.defaultValue ?? 8),
+                        gapY: Number(gapYMeta.defaultValue ?? 8),
+                      };
                       const upd = (patch: any) => updateSelectedObject({ grid: { ...gr, ...patch } });
                       return (
                         <div className="space-y-1.5 mb-2 pb-2 border-b border-[#1a1a1a]">
                           <div className="text-[9px] font-bold uppercase tracking-wider text-[#4a90e2]">Grid Layout</div>
                           <div className="flex space-x-1">
-                            <DraggableNumber label="Columns" value={gr.columns ?? 3} onChange={(v) => upd({ columns: Math.max(1, Math.round(v)) })} step={1} />
+                            <DraggableNumber label={colMeta.label} value={gr.columns ?? Number(colMeta.defaultValue ?? 3)} onChange={(v) => upd({ columns: Math.max(colMeta.min ?? 1, Math.round(v)) })} step={colMeta.step ?? 1} />
                             <div className="flex items-center gap-1">
-                              <span className="text-[10px] text-[#888]">Align</span>
-                              <button onClick={() => upd({ align: "start" })}
-                                className={cn("px-1.5 py-0.5 text-[8px] rounded font-bold uppercase", (gr.align ?? "start") === "start" ? "bg-[#4a90e2] text-black" : "bg-[#1e1e1e] border border-[#333] text-[#666] hover:text-[#aaa]")}>
-                                start
-                              </button>
-                              <button onClick={() => upd({ align: "center" })}
-                                className={cn("px-1.5 py-0.5 text-[8px] rounded font-bold uppercase", gr.align === "center" ? "bg-[#4a90e2] text-black" : "bg-[#1e1e1e] border border-[#333] text-[#666] hover:text-[#aaa]")}>
-                                center
-                              </button>
+                              <span className="text-[10px] text-[#888]">{alignMeta.label}</span>
+                              {(alignMeta.choices || ["start", "center"]).map((choice) => (
+                                <button key={choice} onClick={() => upd({ align: choice })}
+                                  className={cn("px-1.5 py-0.5 text-[8px] rounded font-bold uppercase", (gr.align ?? alignMeta.defaultValue ?? "start") === choice ? "bg-[#4a90e2] text-black" : "bg-[#1e1e1e] border border-[#333] text-[#666] hover:text-[#aaa]")}>
+                                  {choice}
+                                </button>
+                              ))}
                             </div>
                           </div>
                           <div className="flex space-x-1">
-                            <DraggableNumber label="Cell W" value={gr.cellW ?? 64} onChange={(v) => upd({ cellW: Math.max(1, v) })} step={1} />
-                            <DraggableNumber label="Cell H" value={gr.cellH ?? 64} onChange={(v) => upd({ cellH: Math.max(1, v) })} step={1} />
+                            <DraggableNumber label={cellWMeta.label} value={gr.cellW ?? Number(cellWMeta.defaultValue ?? 64)} onChange={(v) => upd({ cellW: Math.max(cellWMeta.min ?? 1, v) })} step={cellWMeta.step ?? 1} />
+                            <DraggableNumber label={cellHMeta.label} value={gr.cellH ?? Number(cellHMeta.defaultValue ?? 64)} onChange={(v) => upd({ cellH: Math.max(cellHMeta.min ?? 1, v) })} step={cellHMeta.step ?? 1} />
                           </div>
                           <div className="flex space-x-1">
-                            <DraggableNumber label="Gap X" value={gr.gapX ?? 8} onChange={(v) => upd({ gapX: Math.max(0, v) })} step={1} />
-                            <DraggableNumber label="Gap Y" value={gr.gapY ?? 8} onChange={(v) => upd({ gapY: Math.max(0, v) })} step={1} />
+                            <DraggableNumber label={gapXMeta.label} value={gr.gapX ?? Number(gapXMeta.defaultValue ?? 8)} onChange={(v) => upd({ gapX: Math.max(gapXMeta.min ?? 0, v) })} step={gapXMeta.step ?? 1} />
+                            <DraggableNumber label={gapYMeta.label} value={gr.gapY ?? Number(gapYMeta.defaultValue ?? 8)} onChange={(v) => upd({ gapY: Math.max(gapYMeta.min ?? 0, v) })} step={gapYMeta.step ?? 1} />
                           </div>
                           <div className="pt-2 mt-1 border-t border-[#333] space-y-1.5" data-grid-repeat-properties>
                             <div className="text-[9px] font-bold uppercase tracking-wider text-[#c4a875]">Template + Data Repeat</div>
@@ -7124,14 +7199,16 @@ const selectedObj = objects.find((o)=>o.id === selectedId) || null;
                     })()}
                     {/* PARALLAX OBJECT PROPERTIES — type="parallax". */}
                     {editTarget.type === "parallax" && (() => {
-                      const pl = (editTarget as any).parallax || { factorX: 0.5, factorY: 0.5 };
+                      const fxMeta = getInspectorField("parallax", "factorX");
+                      const fyMeta = getInspectorField("parallax", "factorY");
+                      const pl = (editTarget as any).parallax || { factorX: fxMeta.defaultValue ?? 0.5, factorY: fyMeta.defaultValue ?? 0.5 };
                       const upd = (patch: any) => updateSelectedObject({ parallax: { ...pl, ...patch } });
                       return (
                         <div className="space-y-1.5 mb-2 pb-2 border-b border-[#1a1a1a]">
                           <div className="text-[9px] font-bold uppercase tracking-wider text-[#999999]">Parallax</div>
                           <div className="flex space-x-1">
-                            <DraggableNumber label="Factor X" value={pl.factorX ?? 0.5} onChange={(v) => upd({ factorX: v })} step={0.1} precision={2} />
-                            <DraggableNumber label="Factor Y" value={pl.factorY ?? 0.5} onChange={(v) => upd({ factorY: v })} step={0.1} precision={2} />
+                            <DraggableNumber label={fxMeta.label} value={pl.factorX ?? Number(fxMeta.defaultValue ?? 0.5)} onChange={(v) => upd({ factorX: v })} step={fxMeta.step ?? 0.1} precision={fxMeta.precision ?? 2} />
+                            <DraggableNumber label={fyMeta.label} value={pl.factorY ?? Number(fyMeta.defaultValue ?? 0.5)} onChange={(v) => upd({ factorY: v })} step={fyMeta.step ?? 0.1} precision={fyMeta.precision ?? 2} />
                           </div>
                           <p className="text-[8px] text-[#666] leading-tight">
                             Children move with the camera at this speed: 0 = stuck (like UI), 1 = normal, 0.5 = half speed. Python: <code className="text-zinc-400">{editTarget.name}.parallax.factorX</code>
@@ -7478,25 +7555,35 @@ const selectedObj = objects.find((o)=>o.id === selectedId) || null;
                                         </select>
                                       </div>
                                       <div className="flex flex-col space-y-1">
-                                        <span className="text-[10px] text-[#888]">Stiffness (Hz)</span>
+                                        <span className="text-[10px] text-[#888]">{getInspectorField("wheel", "stiffness").label}</span>
                                         <div>
-                                          <DraggableNumber
-                                            label="Hz"
-                                            value={(comp as WheelComponent).stiffness ?? 4}
-                                            onChange={(v) => updateComponent(comp.id, { stiffness: v })}
-                                            step={0.5}
-                                          />
+                                          {(() => {
+                                            const meta = getInspectorField("wheel", "stiffness");
+                                            return (
+                                              <DraggableNumber
+                                                label="Hz"
+                                                value={(comp as WheelComponent).stiffness ?? Number(meta.defaultValue ?? 4)}
+                                                onChange={(v) => updateComponent(comp.id, { stiffness: v })}
+                                                step={meta.step ?? 0.5}
+                                              />
+                                            );
+                                          })()}
                                         </div>
                                       </div>
                                       <div className="flex flex-col space-y-1">
-                                        <span className="text-[10px] text-[#888]">Damping</span>
+                                        <span className="text-[10px] text-[#888]">{getInspectorField("wheel", "damping").label}</span>
                                         <div>
-                                          <DraggableNumber
-                                            label="ζ"
-                                            value={(comp as WheelComponent).damping ?? 0.6}
-                                            onChange={(v) => updateComponent(comp.id, { damping: Math.max(0, Math.min(1, v)) })}
-                                            step={0.05}
-                                          />
+                                          {(() => {
+                                            const meta = getInspectorField("wheel", "damping");
+                                            return (
+                                              <DraggableNumber
+                                                label="ζ"
+                                                value={(comp as WheelComponent).damping ?? Number(meta.defaultValue ?? 0.6)}
+                                                onChange={(v) => updateComponent(comp.id, { damping: Math.max(meta.min ?? 0, Math.min(meta.max ?? 1, v)) })}
+                                                step={meta.step ?? 0.05}
+                                              />
+                                            );
+                                          })()}
                                         </div>
                                       </div>
                                       {/* MOVE X / MOVE Y + HAD MIN/MAX (v1.5.11).
@@ -7656,18 +7743,23 @@ const selectedObj = objects.find((o)=>o.id === selectedId) || null;
                                         </select>
                                       </div>
                                       <div>
-                                        <DraggableNumber
-                                          label="g"
-                                          value={
-                                            (comp as RigidbodyComponent).gravity
-                                          }
-                                          onChange={(v) =>
-                                            updateComponent(comp.id, {
-                                              gravity: v,
-                                            })
-                                          }
-                                          step={0.1}
-                                        />
+                                        {(() => {
+                                          const meta = getInspectorField("rigidbody", "gravity");
+                                          return (
+                                            <DraggableNumber
+                                              label="g"
+                                              value={
+                                                (comp as RigidbodyComponent).gravity
+                                              }
+                                              onChange={(v) =>
+                                                updateComponent(comp.id, {
+                                                  gravity: v,
+                                                })
+                                              }
+                                              step={meta.step ?? 0.1}
+                                            />
+                                          );
+                                        })()}
                                       </div>
 
                                       {/* === RIGIDBODY PHYSICS FIELDS === */}
@@ -7675,35 +7767,45 @@ const selectedObj = objects.find((o)=>o.id === selectedId) || null;
 
                                       {/* Mass — object weight */}
                                       <div>
-                                        <DraggableNumber
-                                          label="mass"
-                                          value={
-                                            (comp as RigidbodyComponent).mass ?? 1
-                                          }
-                                          onChange={(v) =>
-                                            updateComponent(comp.id, {
-                                              mass: v,
-                                            })
-                                          }
-                                          step={0.1}
-                                        />
+                                        {(() => {
+                                          const meta = getInspectorField("rigidbody", "mass");
+                                          return (
+                                            <DraggableNumber
+                                              label="mass"
+                                              value={
+                                                (comp as RigidbodyComponent).mass ?? Number(meta.defaultValue ?? 1)
+                                              }
+                                              onChange={(v) =>
+                                                updateComponent(comp.id, {
+                                                  mass: v,
+                                                })
+                                              }
+                                              step={meta.step ?? 0.1}
+                                            />
+                                          );
+                                        })()}
                                       </div>
 
                                       {/* Restitution — bounce */}
                                       <div>
-                                        <DraggableNumber
-                                          label="bounce"
-                                          value={
-                                            (comp as RigidbodyComponent)
-                                              .restitution ?? 0
-                                          }
-                                          onChange={(v) =>
-                                            updateComponent(comp.id, {
-                                              restitution: v,
-                                            })
-                                          }
-                                          step={0.1}
-                                        />
+                                        {(() => {
+                                          const meta = getInspectorField("rigidbody", "restitution");
+                                          return (
+                                            <DraggableNumber
+                                              label="bounce"
+                                              value={
+                                                (comp as RigidbodyComponent)
+                                                  .restitution ?? Number(meta.defaultValue ?? 0)
+                                              }
+                                              onChange={(v) =>
+                                                updateComponent(comp.id, {
+                                                  restitution: v,
+                                                })
+                                              }
+                                              step={meta.step ?? 0.1}
+                                            />
+                                          );
+                                        })()}
                                       </div>
 
                                       {/* Freeze Rotation — toggle */}
@@ -7983,15 +8085,20 @@ const selectedObj = objects.find((o)=>o.id === selectedId) || null;
                                         </span>
                                       </div>
                                       <div className="flex items-center space-x-2">
-                                        <span className="text-[10px] text-[#888] flex-1">Size</span>
-                                        <DraggableNumber
-                                          className="w-20"
-                                          label="px"
-                                          value={(comp as TextComponent).fontSize}
-                                          onChange={(v) => updateComponent(comp.id, { fontSize: Math.max(1, Math.round(v)) })}
-                                          step={1}
-                                          min={1}
-                                        />
+                                        <span className="text-[10px] text-[#888] flex-1">{getInspectorField("text", "fontSize").label}</span>
+                                        {(() => {
+                                          const meta = getInspectorField("text", "fontSize");
+                                          return (
+                                            <DraggableNumber
+                                              className="w-20"
+                                              label="px"
+                                              value={(comp as TextComponent).fontSize}
+                                              onChange={(v) => updateComponent(comp.id, { fontSize: Math.max(meta.min ?? 1, Math.round(v)) })}
+                                              step={meta.step ?? 1}
+                                              min={meta.min ?? 1}
+                                            />
+                                          );
+                                        })()}
                                       </div>
                                       <div className="flex items-center space-x-2">
                                         <span className="text-[10px] text-[#888] flex-1">Color</span>
@@ -8061,28 +8168,40 @@ const selectedObj = objects.find((o)=>o.id === selectedId) || null;
                                         </select>
                                       </div>
                                       <div className="flex items-center space-x-2">
-                                        <span className="text-[10px] text-[#888] flex-1" title="-1 shows all characters; 0..N hides later chars without shifting layout">Visible Chars</span>
-                                        <DraggableNumber
-                                          className="w-20"
-                                          label="ch"
-                                          value={(comp as TextComponent).visibleChars ?? -1}
-                                          onChange={(v) => updateComponent(comp.id, { visibleChars: Math.max(-1, Math.floor(v)) })}
-                                          step={1}
-                                          min={-1}
-                                        />
+                                        <span className="text-[10px] text-[#888] flex-1" title="-1 shows all characters; 0..N hides later chars without shifting layout">{getInspectorField("text", "visibleChars").label}</span>
+                                        {(() => {
+                                          const meta = getInspectorField("text", "visibleChars");
+                                          return (
+                                            <DraggableNumber
+                                              className="w-20"
+                                              label="ch"
+                                              value={(comp as TextComponent).visibleChars ?? Number(meta.defaultValue ?? -1)}
+                                              onChange={(v) => updateComponent(comp.id, { visibleChars: Math.max(meta.min ?? -1, Math.floor(v)) })}
+                                              step={meta.step ?? 1}
+                                              min={meta.min ?? -1}
+                                            />
+                                          );
+                                        })()}
                                       </div>
                                       <div className="flex items-center space-x-2">
                                         <span className="text-[10px] text-[#888] flex-1">Line / Spacing</span>
-                                        <DraggableNumber
-                                          className="w-16"
-                                          label="lh"
-                                          value={(comp as TextComponent).lineHeight ?? 1.25}
-                                          onChange={(v) => updateComponent(comp.id, { lineHeight: Math.max(0.5, Math.min(4, v)) })}
-                                          step={0.1}
-                                          precision={2}
-                                          min={0.5}
-                                          max={4}
-                                        />
+                                        {(() => {
+                                          const meta = getInspectorField("text", "lineHeight");
+                                          const lhMin = meta.min ?? 0.5;
+                                          const lhMax = meta.max ?? 4;
+                                          return (
+                                            <DraggableNumber
+                                              className="w-16"
+                                              label="lh"
+                                              value={(comp as TextComponent).lineHeight ?? Number(meta.defaultValue ?? 1.25)}
+                                              onChange={(v) => updateComponent(comp.id, { lineHeight: Math.max(lhMin, Math.min(lhMax, v)) })}
+                                              step={meta.step ?? 0.1}
+                                              precision={meta.precision ?? 2}
+                                              min={lhMin}
+                                              max={lhMax}
+                                            />
+                                          );
+                                        })()}
                                         <DraggableNumber
                                           className="w-16"
                                           label="ls"
@@ -8103,14 +8222,19 @@ const selectedObj = objects.find((o)=>o.id === selectedId) || null;
                                       </label>
                                       <div className="flex items-center space-x-2">
                                         <span className="text-[10px] text-[#888] flex-1">Outline</span>
-                                        <DraggableNumber
-                                          className="w-16"
-                                          label="px"
-                                          value={(comp as TextComponent).outlineWidth || 0}
-                                          onChange={(v) => updateComponent(comp.id, { outlineWidth: Math.max(0, v) })}
-                                          step={1}
-                                          min={0}
-                                        />
+                                        {(() => {
+                                          const meta = getInspectorField("text", "outlineWidth");
+                                          return (
+                                            <DraggableNumber
+                                              className="w-16"
+                                              label="px"
+                                              value={(comp as TextComponent).outlineWidth || Number(meta.defaultValue ?? 0)}
+                                              onChange={(v) => updateComponent(comp.id, { outlineWidth: Math.max(meta.min ?? 0, v) })}
+                                              step={meta.step ?? 1}
+                                              min={meta.min ?? 0}
+                                            />
+                                          );
+                                        })()}
                                         <ColorPickerButton
                                           color={(comp as TextComponent).outlineColor || "#000000"}
                                           onChange={(hex) => updateComponent(comp.id, { outlineColor: hex })}

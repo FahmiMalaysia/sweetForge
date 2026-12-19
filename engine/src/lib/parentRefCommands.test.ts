@@ -80,9 +80,9 @@ describe("relative refs: *_obj commands accept \"parent\" / \"self\" / \"grandpa
     expect((ctx.locals as any).v.vy).toBe(8);
   });
 
-  it("position_obj(\"parent\", x=200) moves the parent", () => {
+  it("transform_obj(\"parent\", x=200) moves the parent", () => {
     const ctx = makeCtx();
-    runEvent(parseScript("on run:\n    position_obj(\"parent\", x=200)"), "event_run", ctx);
+    runEvent(parseScript("on run:\n    transform_obj(\"parent\", x=200)"), "event_run", ctx);
     const boss = (ctx.objects as any)[0].children[0];
     expect(boss.transform.x).toBe(200);
   });
@@ -99,7 +99,7 @@ describe("relative refs: *_obj commands accept \"parent\" / \"self\" / \"grandpa
   it("\"grandparent\" dan chain \"parent.parent\" resolve 2 tingkat ke atas", () => {
     const ctx = makeCtx();
     runEvent(parseScript(
-      "on run:\n    l.g1 = position_obj(\"grandparent\", \"x\")\n    l.g2 = position_obj(\"parent.parent\", \"x\")"
+      "on run:\n    l.g1 = transform_obj(\"grandparent\")[\"x\"]\n    l.g2 = transform_obj(\"parent.parent\")[\"x\"]"
     ), "event_run", ctx);
     expect((ctx.locals as any).g1).toBe(0); // World x
     expect((ctx.locals as any).g2).toBe(0);
@@ -130,14 +130,14 @@ describe("relative refs: *_obj commands accept \"parent\" / \"self\" / \"grandpa
 
   it("self merujuk object skrip sendiri (script-only child)", () => {
     const ctx = makeCtx();
-    runEvent(parseScript("on run:\n    l.px = position_obj(\"self\", \"x\")\n    l.bx = position_obj(\"parent\", \"x\")"), "event_run", ctx);
+    runEvent(parseScript("on run:\n    l.px = transform_obj(\"self\")[\"x\"]\n    l.bx = transform_obj(\"parent\")[\"x\"]"), "event_run", ctx);
     expect((ctx.locals as any).px).toBe(0);   // Sfx x
     expect((ctx.locals as any).bx).toBe(50);  // Boss x
   });
 
   it("nama object biasa masih jalan — tiada regresi", () => {
     const ctx = makeCtx();
-    runEvent(parseScript("on run:\n    l.x = position_obj(\"Boss\", \"x\")"), "event_run", ctx);
+    runEvent(parseScript("on run:\n    l.x = transform_obj(\"Boss\")[\"x\"]"), "event_run", ctx);
     expect((ctx.locals as any).x).toBe(50);
   });
 });

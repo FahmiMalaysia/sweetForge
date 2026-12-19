@@ -67,10 +67,10 @@ describe("transform world coordinates (Python API)", () => {
     expect((ctx.globals as any).wr).toBe(35); // rot kekal aditif: 30 + 5
   });
 
-  it("get_position_x/y stay LOCAL (parent-relative)", () => {
+  it("transform_obj() snapshot x/y stay LOCAL (parent-relative)", () => {
     const ctx = makeContext();
     runEvent(
-      parseScript('on run:\n    g.lx = get_position_x("Child")\n    g.ly = get_position_y("Child")'),
+      parseScript('on run:\n    g.t = transform_obj("Child")\n    g.lx = g.t["x"]\n    g.ly = g.t["y"]'),
       "event_run",
       ctx,
     );

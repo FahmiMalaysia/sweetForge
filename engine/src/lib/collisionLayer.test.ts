@@ -174,7 +174,7 @@ describe("COLLISION LAYER/MASK — Box2D sebenar (box/circle/polygon)", () => {
     expect(r2.finalY, "floor mask tanpa layer 3 → polygon jatuh tembus").toBeGreaterThan(520);
   });
 
-  it("set_collision_layer() SEMASA game berjalan — mask 0 selepas berlabuh → jatuh tembus", () => {
+  it("collision_obj() SEMASA game berjalan — mask 0 selepas berlabuh → jatuh tembus", () => {
     resetPhysicsWorld();
     const floor = obj("floor", 400, 470, "box", { static: true, w: 3000, h: 20 });
     const cube = obj("cube", 400, 300, "box", { w: 30, h: 30 });
@@ -185,14 +185,14 @@ describe("COLLISION LAYER/MASK — Box2D sebenar (box/circle/polygon)", () => {
     expect(restingY).toBeLessThan(470);
 
     const ctx = makeCtx(objects);
-    runEvent(parseScript('on run:\n    set_collision_layer("cube", mask=0)'), "event_run", ctx);
+    runEvent(parseScript('on run:\n    collision_obj("cube", mask=0)'), "event_run", ctx);
     expect(ctx.runtimeErrors.filter((e: any) => e.type === "error").length).toBe(0);
 
     for (let i = 0; i < 60; i++) step(objects, velocities);
     expect(cube.transform.y, "selepas mask=0 → jatuh tembus").toBeGreaterThan(520);
   });
 
-  it("set_collision_layer() layer juga boleh ditukar runtime (layer 5 → categoryBits 16)", () => {
+  it("collision_obj() layer juga boleh ditukar runtime (layer 5 → categoryBits 16)", () => {
     resetPhysicsWorld();
     const floor = obj("floor", 400, 470, "box", { static: true, w: 3000, h: 20, layer: 1, mask: 65535 });
     const poly = obj("poly", 400, 300, "polygon", { w: 34, h: 34, layer: 5, mask: 65535 });
@@ -203,12 +203,12 @@ describe("COLLISION LAYER/MASK — Box2D sebenar (box/circle/polygon)", () => {
 
     // Tukar floor mask kepada layer-1 sahaja → layer 5 tak dilanggar lagi
     const ctx = makeCtx(objects);
-    runEvent(parseScript('on run:\n    set_collision_layer("floor", mask=1)'), "event_run", ctx);
+    runEvent(parseScript('on run:\n    collision_obj("floor", mask=1)'), "event_run", ctx);
     for (let i = 0; i < 60; i++) step(objects, velocities);
     expect(poly.transform.y, "floor mask 1 tak mengandungi layer 5 → jatuh tembus").toBeGreaterThan(520);
   });
 
-  it("get_collision_layer/get_collision_mask baca nilai semasa (default & selepas set)", () => {
+  it("collision_obj() snapshot baca nilai layer/mask semasa (default & selepas set)", () => {
     resetPhysicsWorld();
     const floor = obj("floor", 400, 470, "box", { static: true, w: 3000, h: 20 });
     const cube = obj("cube", 400, 300, "box", { w: 30, h: 30 });
@@ -216,7 +216,7 @@ describe("COLLISION LAYER/MASK — Box2D sebenar (box/circle/polygon)", () => {
     const ctx = makeCtx(objects);
     runEvent(
       parseScript(
-        'on run:\n    g.l0 = get_collision_layer("cube")\n    g.m0 = get_collision_mask("cube")\n    set_collision_layer("cube", layer=7, mask=3)\n    g.l1 = get_collision_layer("cube")\n    g.m1 = get_collision_mask("cube")',
+        'on run:\n    g.c0 = collision_obj("cube")\n    g.l0 = g.c0["layer"]\n    g.m0 = g.c0["mask"]\n    collision_obj("cube", layer=7, mask=3)\n    g.c1 = collision_obj("cube")\n    g.l1 = g.c1["layer"]\n    g.m1 = g.c1["mask"]',
       ),
       "event_run",
       ctx,
