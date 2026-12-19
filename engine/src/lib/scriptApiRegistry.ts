@@ -7,7 +7,7 @@ export type ApiArg = {
 
 export type ApiFunction = {
   name: string;
-  category: "movement" | "object" | "animation" | "input" | "camera" | "display" | "text" | "audio" | "storage" | "debug" | "math" | "string" | "physics" | "dynamic";
+  category: "movement" | "object" | "animation" | "input" | "camera" | "display" | "text" | "audio" | "storage" | "debug" | "math" | "string" | "physics" | "dynamic" | "component" | "ui" | "sprite";
   detail: string;
   snippet?: string;
   args?: ApiArg[];
@@ -25,6 +25,9 @@ export type ApiProperty = {
   name: string;
   detail: string;
   type?: string;
+  /** Canonical data field bila `name` ialah alias (contoh: "image" → "assetUrl").
+   *  Diproses oleh applyGroupKwargs dalam scriptEngine. */
+  key?: string;
 };
 
 export const SCRIPT_GLOBALS: ApiProperty[] = [
@@ -64,6 +67,8 @@ export const SCRIPT_GLOBALS: ApiProperty[] = [
   { name: "world_gravity", detail: "global gravity acceleration scale" },
   { name: "terminal_velocity", detail: "max vertical falling speed" },
   { name: "_lastCreatedId", detail: "id returned by last create()" },
+  { name: "ui_control_name", detail: "name of the UI control that fired ui_change/ui_submit/ui_focus/ui_blur" },
+  { name: "ui_control_value", detail: "new value of the UI control that fired the event" },
 ];
 
 export const SCRIPT_EVENTS: ApiEvent[] = [
@@ -90,7 +95,89 @@ export const SCRIPT_EVENTS: ApiEvent[] = [
   { name: "collision_stay", insertText: 'collision_stay("ground"):', detail: "while colliding" },
   { name: "collision_exit", insertText: 'collision_exit("ground"):', detail: "collision ended" },
   { name: "animation_finish", insertText: 'animation_finish("clip"):', detail: "non-loop animation finished" },
+  { name: "ui_change", insertText: 'ui_change("button"):', detail: "UI control value changed (toggle/dropdown/tab/text_input)" },
+  { name: "ui_submit", insertText: 'ui_submit("input"):', detail: "text input confirmed (Enter/Done)" },
+  { name: "ui_focus", insertText: 'ui_focus("input"):', detail: "UI control gained focus" },
+  { name: "ui_blur", insertText: 'ui_blur("input"):', detail: "UI control lost focus" },
 ];
+
+// ============================================================
+// SCHEMA REGISTRY — sumber kebenaran untuk SEMUA property yang
+// boleh dikawal melalui script. PROPERTY_GROUPS ialah senarai
+// canonical data field per kumpulan (nama field sebenar dalam
+// data objek/component). PROPERTY_ALIASES pula memetakan nama
+// script-friendly (tile_scale) ke field canonical (tileScale).
+//
+// "Apa yang wujud di Properties itulah yang script boleh kawal" —
+// bila field baharu ditambah pada UIControlConfig/component dan
+// didaftarkan di sini, syntax, autocomplete dan guide hidup
+// secara automatik (lihat ScriptingGuideCoverage.test.ts yang
+// paksa kelengkapan registry lawan schema).
+// ============================================================
+export const OBJECT_PROPERTIES: ApiProperty[] = [
+  { name: "x", detail: "position x" }, { name: "y", detail: "position y" },
+  { name: "position", detail: "position proxy" }, { name: "pos", detail: "position proxy" },
+  { name: "width", detail: "visual width / sX" }, { name: "height", detail: "visual height / sY" },
+  { name: "scale", detail: "scale proxy" }, { name: "size", detail: "size proxy" },
+  { name: "rotation", detail: "rotation degrees" }, { name: "rot", detail: "rotation degrees" }, { name: "angle", detail: "rotation degrees" },
+  { name: "opacity", detail: "0..1 opacity" }, { name: "z", detail: "z order" }, { name: "ui", detail: "screen-space UI object" },
+  { name: "sprite", detail: "Sprite component" }, { name: "rigidbody", detail: "Rigidbody component" }, { name: "collision", detail: "Collision component" }, { name: "text", detail: "Text component" }, { name: "animation", detail: "Animation component" },
+  { name: "props", detail: "custom data dictionary" }, { name: "tags", detail: "tag list" }, { name: "tag", detail: "first tag" }, { name: "layer", detail: "layer name" }, { name: "groups", detail: "group list" },
+  { name: "parent", detail: "parent object" }, { name: "children", detail: "child objects" }, { name: "components", detail: "component array" },
+  { name: "grounded", detail: "is grounded" }, { name: "ground_name", detail: "ground object name" }, { name: "velocity", detail: "velocity object" },
+];
+
+export const PROPERTY_GROUPS: Record<string, ApiProperty[]> = {
+  transform: [
+    { name: "x", detail: "position x" }, { name: "y", detail: "position y" }, { name: "sX", detail: "width / scale x" }, { name: "sY", detail: "height / scale y" }, { name: "rot", detail: "rotation" }, { name: "opacity", detail: "0..1" }, { name: "z", detail: "z order" }, { name: "ui", detail: "screen-space" }, { name: "anchor", detail: "anchor preset" }, { name: "visible", detail: "render visibility (false = sembunyi)" },
+  ],
+  position: [{ name: "x", detail: "position x" }, { name: "y", detail: "position y" }],
+  pos: [{ name: "x", detail: "position x" }, { name: "y", detail: "position y" }],
+  scale: [{ name: "x", detail: "width / sX" }, { name: "y", detail: "height / sY" }],
+  size: [{ name: "x", detail: "width / sX" }, { name: "y", detail: "height / sY" }],
+  velocity: [{ name: "vx", detail: "velocity x" }, { name: "vy", detail: "velocity y" }, { name: "vrot", detail: "angular velocity" }],
+  sprite: [
+    { name: "color", detail: "sprite color / tint source" }, { name: "assetUrl", detail: "image url (resolved from Resources)" }, { name: "stretch", detail: "stretch image" }, { name: "tint", detail: "multiply-blend color into image" }, { name: "tile", detail: "repeat image as tiles" }, { name: "tileScale", detail: "per-tile scale (tile=true)" }, { name: "tileOffsetX", detail: "tile pattern offset x px" }, { name: "tileOffsetY", detail: "tile pattern offset y px" },
+  ],
+  rigidbody: [
+    { name: "gravity", detail: "gravity scale" }, { name: "bodyType", detail: "dynamic/static" }, { name: "sensorType", detail: "solid/sensor/none" }, { name: "mass", detail: "weight (pushes lighter bodies)" }, { name: "freezeRotation", detail: "keep upright (vrot=0)" }, { name: "restitution", detail: "bounce 0..1" }, { name: "friction", detail: "0 frictionless .. 1 sticky" },
+  ],
+  collision: [
+    { name: "collisionType", detail: "box/circle/polygon" }, { name: "width", detail: "collision width" }, { name: "height", detail: "collision height" }, { name: "offsetX", detail: "offset x" }, { name: "offsetY", detail: "offset y" }, { name: "points", detail: "polygon points" }, { name: "layer", detail: "collision layer 1-32" }, { name: "mask", detail: "layer bitmask yang dilanggar" },
+  ],
+  text: [
+    { name: "text", detail: "text content" }, { name: "color", detail: "text color" }, { name: "fontSize", detail: "font size" }, { name: "fontFamily", detail: "font" }, { name: "align", detail: "left/center/right/justify" }, { name: "valign", detail: "top/middle/bottom" }, { name: "wrap", detail: "wrap/nowrap/clip" }, { name: "lineHeight", detail: "line height multiplier" }, { name: "letterSpacing", detail: "letter spacing px" }, { name: "shadow", detail: "shadow" }, { name: "outlineWidth", detail: "outline width" }, { name: "outlineColor", detail: "outline color" }, { name: "bbcode", detail: "parse [wave] BBCode tags" }, { name: "visibleChars", detail: "Godot visible_characters (-1 = all)" }, { name: "opacity", detail: "0..1 text opacity" },
+  ],
+  animation: [
+    { name: "clipId", detail: "animation clip id" }, { name: "autoplay", detail: "play on run" }, { name: "playing", detail: "runtime playing" }, { name: "loop", detail: "loop" }, { name: "speed", detail: "speed multiplier" }, { name: "fps", detail: "legacy fps" }, { name: "frames", detail: "legacy per-object frame list" },
+  ],
+  uiControl: [
+    { name: "kind", detail: "toggle/text_input/dropdown/tab/tooltip" }, { name: "label", detail: "label text" }, { name: "value", detail: "current value (bool/string)" }, { name: "placeholder", detail: "text input placeholder" }, { name: "placeholderColor", detail: "placeholder color" }, { name: "menuBackgroundColor", detail: "dropdown menu background" }, { name: "menuTextColor", detail: "dropdown menu text" }, { name: "options", detail: "dropdown/tab option list" }, { name: "targetObjectId", detail: "bound target object id" }, { name: "disabled", detail: "disable interaction" }, { name: "backgroundColor", detail: "control background" }, { name: "textColor", detail: "label text color" }, { name: "borderColor", detail: "border color" }, { name: "borderWidth", detail: "border width px" }, { name: "cornerRadius", detail: "corner radius px" }, { name: "padding", detail: "inner padding px" }, { name: "fontFamily", detail: "label font" }, { name: "fontSize", detail: "label font size" }, { name: "fontWeight", detail: "label font weight" }, { name: "textAlign", detail: "left/center/right" }, { name: "contentGap", detail: "gap px" }, { name: "toggleWidth", detail: "toggle track width" }, { name: "toggleHeight", detail: "toggle track height" }, { name: "toggleKnobSize", detail: "toggle knob size" }, { name: "toggleRadius", detail: "toggle track radius" }, { name: "toggleInset", detail: "toggle knob inset" }, { name: "knobColor", detail: "toggle knob color" }, { name: "tabIndicatorSize", detail: "tab indicator px" }, { name: "opacity", detail: "0..1" }, { name: "hoverColor", detail: "hover state color" }, { name: "activeColor", detail: "active/on state color" }, { name: "disabledColor", detail: "disabled state color" }, { name: "accentColor", detail: "accent (focus/selection)" },
+  ],
+  props: [{ name: "hp", detail: "custom hp example" }, { name: "damage", detail: "custom damage example" }, { name: "item_id", detail: "custom item id example" }],
+};
+
+/** Alias script-friendly → canonical field, per kumpulan. Diproses oleh
+ *  applyGroupKwargs dalam scriptEngine; autocomplete turut mencadang. */
+export const PROPERTY_ALIASES: Record<string, Record<string, string>> = {
+  transform: { alpha: "opacity", screen_space: "ui", visibility: "visible", width: "sX", height: "sY" },
+  sprite: { image: "assetUrl", asset: "assetUrl", tile_scale: "tileScale", tile_offset_x: "tileOffsetX", tile_offset_y: "tileOffsetY" },
+  rigidbody: { body_type: "bodyType", sensor_type: "sensorType" },
+  collision: { shape: "collisionType" },
+  text: { value: "text", size: "fontSize", font: "fontFamily", line_height: "lineHeight", letter_spacing: "letterSpacing", outline: "outlineWidth", outline_color: "outlineColor", visible_chars: "visibleChars" },
+  animation: { clip: "clipId" },
+};
+
+/** Jana senarai kwargs autocomplete daripada registry — nama canonical
+ *  + alias, supaya fungsi keluarga baharu sentiasa sync dengan schema. */
+function groupKwargs(group: string): ApiArg[] {
+  const props = PROPERTY_GROUPS[group] || [];
+  const aliases = PROPERTY_ALIASES[group] || {};
+  return [
+    ...props.map((p) => ({ name: p.name, detail: p.detail })),
+    ...Object.keys(aliases).map((a) => ({ name: a, detail: `alias for ${aliases[a]}` })),
+  ];
+}
 
 export const SCRIPT_FUNCTIONS: ApiFunction[] = [
   { name: "velocity", category: "movement", detail: "set self velocity", snippet: "(vx=0, vy=0)", kwargs: [{ name: "vx", detail: "velocity x" }, { name: "vy", detail: "velocity y" }, { name: "vrot", detail: "rotation velocity" }] },
@@ -155,7 +242,7 @@ export const SCRIPT_FUNCTIONS: ApiFunction[] = [
     { name: "zoom", detail: "scale 1.0=normal 2.0=zoom in 0.5=zoom out" },
     { name: "scale", detail: "alias for zoom" },
   ] },
-  { name: "camera_set_offset", category: "camera", detail: "update camera offset/limits/zoom without re-set target", snippet: '(offset_y=150)', kwargs: [
+  { name: "camera_set_offset", category: "camera", detail: "update camera offset/limits/zoom without re-set target", snippet: "(offset_y=150)", kwargs: [
     { name: "offset_x" }, { name: "offset_y" }, { name: "deadzone" },
     { name: "limit_x", detail: "[min, max] clamp x" },
     { name: "limit_y", detail: "[min, max] clamp y" },
@@ -164,8 +251,8 @@ export const SCRIPT_FUNCTIONS: ApiFunction[] = [
     { name: "left" }, { name: "right" }, { name: "top" }, { name: "bottom" },
     { name: "zoom" }, { name: "scale" },
   ] },
-  { name: "camera_set", category: "camera", detail: "manual camera position", snippet: '(x=0, y=0)', kwargs: [{ name: "x" }, { name: "y" }] },
-  { name: "camera_move", category: "camera", detail: "move camera delta", snippet: '(dx=10, dy=0)', kwargs: [{ name: "dx" }, { name: "dy" }] },
+  { name: "camera_set", category: "camera", detail: "manual camera position", snippet: "(x=0, y=0)", kwargs: [{ name: "x" }, { name: "y" }] },
+  { name: "camera_move", category: "camera", detail: "move camera delta", snippet: "(dx=10, dy=0)", kwargs: [{ name: "dx" }, { name: "dy" }] },
   { name: "set_resolution_mode", category: "display", detail: "switch the logical canvas mode for this Run", snippet: '("portrait")', args: [{ name: "mode", type: "string", detail: "portrait or landscape" }] },
   { name: "get_resolution_mode", category: "display", detail: "read the current logical canvas mode", snippet: "()" },
 
@@ -175,7 +262,7 @@ export const SCRIPT_FUNCTIONS: ApiFunction[] = [
   { name: "set_text_obj", category: "text", detail: "set object text", snippet: '("label", "Hello")' },
   { name: "style_text", category: "text", detail: "style self text", snippet: '(color="#fff", size=24)', kwargs: [{ name: "color" }, { name: "size" }, { name: "align" }, { name: "font" }, { name: "shadow" }, { name: "outline" }, { name: "outline_color" }, { name: "opacity" }] },
   { name: "style_text_obj", category: "text", detail: "style object text", snippet: '("label", color="#fff")' },
-  { name: "set_text_opacity", category: "text", detail: "set self text opacity (0..1)", snippet: '(0.5)' },
+  { name: "set_text_opacity", category: "text", detail: "set self text opacity (0..1)", snippet: "(0.5)" },
   { name: "set_text_opacity_obj", category: "text", detail: "set object text opacity by name", snippet: '("label", 0.5)' },
   { name: "text_write", category: "text", detail: "Godot-style zero-jump typewriter with BBCode, cps, sound blip & 10 effects", snippet: '("Dialog", "Hello [wave]World[/wave]!", cps=35, effect="fade_char")', kwargs: [{ name: "cps", detail: "characters per second (default 35)" }, { name: "duration", detail: "total seconds (overrides cps)" }, { name: "effect", detail: "char | fade_char | pop | word | line | scramble | glitch | reverse | fade | erase" }, { name: "sound", detail: "audio asset name for typing blip" }, { name: "sound_every", detail: "play sound every N chars (default 1)" }, { name: "cursor" }, { name: "blink" }, { name: "pause_punct" }, { name: "loop" }, { name: "loop_delay" }, { name: "on_complete" }] },
   { name: "set_text_visible", category: "text", detail: "set visible characters count or ratio (0..1) without shifting layout", snippet: '("Dialog", chars=10)', kwargs: [{ name: "chars", detail: "visible characters (-1 = all)" }, { name: "ratio", detail: "visible ratio 0.0..1.0" }] },
@@ -216,10 +303,39 @@ export const SCRIPT_FUNCTIONS: ApiFunction[] = [
   { name: "print", category: "debug", detail: "normal console log", snippet: '("hello")' },
   { name: "print_debug", category: "debug", detail: "top debug watch/line", snippet: '("hp", g.hp)' },
   { name: "clear_debug", category: "debug", detail: "clear debug watch", snippet: "()" },
-  { name: "set", category: "dynamic", detail: "dynamic setter", snippet: '(target, width=50)' },
+  { name: "set", category: "dynamic", detail: "dynamic setter", snippet: "(target, width=50)" },
   { name: "get", category: "dynamic", detail: "dynamic getter", snippet: '(target, "width")' },
   { name: "set_property", category: "dynamic", detail: "set by string path", snippet: '("player", "transform.x", 100)' },
   { name: "get_property", category: "dynamic", detail: "get by string path", snippet: '("player", "transform.x")' },
+  // === COMPONENT PROPERTY FAMILIES (v2.0.14) — gaya transform(), kwargs
+  // diproses generik dari PROPERTY_GROUPS supaya property baharu pada
+  // component masa depan automatik boleh dikawal melalui kod. ===
+  { name: "sprite", category: "component", detail: "set self sprite properties — component dicipta automatik jika tiada", snippet: '(color="#ff0000")', kwargs: groupKwargs("sprite") },
+  { name: "sprite_obj", category: "component", detail: "set another object's sprite properties", snippet: '("player", color="#ff0000")', args: [{ name: "target", detail: "name, \"parent\", \"self\", \"#tag\", \".layer\"" }], kwargs: groupKwargs("sprite") },
+  { name: "rigidbody", category: "component", detail: "set self rigidbody properties — auto-create jika tiada", snippet: "(mass=2, gravity=1)", kwargs: groupKwargs("rigidbody") },
+  { name: "rigidbody_obj", category: "component", detail: "set another object's rigidbody properties", snippet: '("player", mass=2)', args: [{ name: "target" }], kwargs: groupKwargs("rigidbody") },
+  { name: "collision", category: "component", detail: "set self collision properties — auto-create jika tiada", snippet: '(shape="box", width=50)', kwargs: groupKwargs("collision") },
+  { name: "collision_obj", category: "component", detail: "set another object's collision properties", snippet: '("player", shape="box")', args: [{ name: "target" }, { name: "shape", detail: "optional positional shape: box/circle/polygon" }], kwargs: groupKwargs("collision") },
+  { name: "text", category: "component", detail: "set self text component properties — auto-create jika tiada", snippet: '(value="Hello", size=24)', kwargs: groupKwargs("text") },
+  { name: "text_obj", category: "component", detail: "set another object's text component properties", snippet: '("label", value="Hello")', args: [{ name: "target" }, { name: "value", detail: "optional positional text" }], kwargs: groupKwargs("text") },
+  { name: "animation", category: "component", detail: "set self animation component properties — auto-create jika tiada", snippet: '(clip="walk", autoplay=True)', kwargs: groupKwargs("animation") },
+  { name: "animation_obj", category: "component", detail: "set another object's animation component properties", snippet: '("player", clip="walk")', args: [{ name: "target" }], kwargs: groupKwargs("animation") },
+
+  // === UI CONTROL FAMILY (v2.0.14) — kawal 100% property UIControl dari kod. ===
+  { name: "ui_control", category: "ui", detail: "set self UI control properties (objek ui-control)", snippet: '(label="Music", value=True)', kwargs: groupKwargs("uiControl") },
+  { name: "ui_control_obj", category: "ui", detail: "set another object's UI control properties", snippet: '("btnStart", label="GO")', args: [{ name: "target" }], kwargs: groupKwargs("uiControl") },
+  { name: "ui_control_by_id", category: "ui", detail: "set UI control properties by object id", snippet: '("id", label="GO")', args: [{ name: "id" }], kwargs: groupKwargs("uiControl") },
+  { name: "ui_value", category: "ui", detail: "read current UI control value (True/False/string)", snippet: '("btnMusic")' },
+  { name: "set_ui_value", category: "ui", detail: "set UI control value from code (toggle/input/dropdown)", snippet: '("btnMusic", False)' },
+  { name: "close_keyboard", category: "ui", detail: "close the on-device keyboard (blur active input)", snippet: "()" },
+
+  // === COMPONENT LIFECYCLE (v2.0.14) — add/adjust/delete component dari kod. ===
+  { name: "add_component", category: "component", detail: "add component to object (idempotent — kalau dah ada, adjust sahaja) dan pulangkan component", snippet: '("player", "rigidbody", mass=2)', args: [{ name: "target", detail: "optional — object name/#tag; ketik pertama boleh jadi jenis untuk self" }, { name: "type", detail: "sprite, rigidbody, collision, text, animation, wheel, ui" }] },
+  { name: "remove_component", category: "component", detail: "remove first component of type from object", snippet: '("player", "rigidbody")' },
+  { name: "has_component", category: "component", detail: "true when object has component of type", snippet: '("player", "collision")' },
+  { name: "component_obj", category: "component", detail: "get component reference (guna dengan set()/get()) atau None", snippet: '("player", "collision")' },
+  { name: "component_count", category: "component", detail: "number of components on object", snippet: '("player")' },
+
   { name: "get_position_x", category: "object", detail: "object x", snippet: '("player")' },
   { name: "get_position_y", category: "object", detail: "object y", snippet: '("player")' },
   { name: "get_velocity_x", category: "movement", detail: "object vx", snippet: '("player")' },
@@ -283,36 +399,6 @@ export const SCRIPT_ALL_FUNCTIONS: ApiFunction[] = [
   ...SCRIPT_STRING_FUNCTIONS.filter((fn) => !SCRIPT_FUNCTIONS.some((f) => f.name === fn.name)),
 ];
 
-export const OBJECT_PROPERTIES: ApiProperty[] = [
-  { name: "x", detail: "position x" }, { name: "y", detail: "position y" },
-  { name: "position", detail: "position proxy" }, { name: "pos", detail: "position proxy" },
-  { name: "width", detail: "visual width / sX" }, { name: "height", detail: "visual height / sY" },
-  { name: "scale", detail: "scale proxy" }, { name: "size", detail: "size proxy" },
-  { name: "rotation", detail: "rotation degrees" }, { name: "rot", detail: "rotation degrees" }, { name: "angle", detail: "rotation degrees" },
-  { name: "opacity", detail: "0..1 opacity" }, { name: "z", detail: "z order" }, { name: "ui", detail: "screen-space UI object" },
-  { name: "sprite", detail: "Sprite component" }, { name: "rigidbody", detail: "Rigidbody component" }, { name: "collision", detail: "Collision component" }, { name: "text", detail: "Text component" }, { name: "animation", detail: "Animation component" },
-  { name: "props", detail: "custom data dictionary" }, { name: "tags", detail: "tag list" }, { name: "tag", detail: "first tag" }, { name: "layer", detail: "layer name" }, { name: "groups", detail: "group list" },
-  { name: "parent", detail: "parent object" }, { name: "children", detail: "child objects" }, { name: "components", detail: "component array" },
-  { name: "grounded", detail: "is grounded" }, { name: "ground_name", detail: "ground object name" }, { name: "velocity", detail: "velocity object" },
-];
-
-export const PROPERTY_GROUPS: Record<string, ApiProperty[]> = {
-  transform: [
-    { name: "x", detail: "position x" }, { name: "y", detail: "position y" }, { name: "sX", detail: "width / scale x" }, { name: "sY", detail: "height / scale y" }, { name: "rot", detail: "rotation" }, { name: "opacity", detail: "0..1" }, { name: "z", detail: "z order" }, { name: "ui", detail: "screen-space" }, { name: "anchor", detail: "anchor preset" },
-  ],
-  position: [{ name: "x", detail: "position x" }, { name: "y", detail: "position y" }],
-  pos: [{ name: "x", detail: "position x" }, { name: "y", detail: "position y" }],
-  scale: [{ name: "x", detail: "width / sX" }, { name: "y", detail: "height / sY" }],
-  size: [{ name: "x", detail: "width / sX" }, { name: "y", detail: "height / sY" }],
-  velocity: [{ name: "vx", detail: "velocity x" }, { name: "vy", detail: "velocity y" }, { name: "vrot", detail: "angular velocity" }],
-  sprite: [{ name: "color", detail: "sprite color" }, { name: "assetUrl", detail: "image url" }, { name: "image", detail: "image alias" }, { name: "stretch", detail: "stretch image" }],
-  rigidbody: [{ name: "gravity", detail: "gravity scale" }, { name: "bodyType", detail: "dynamic/static" }, { name: "body_type", detail: "body type alias" }, { name: "sensorType", detail: "solid/sensor/none" }, { name: "sensor_type", detail: "sensor alias" }],
-  collision: [{ name: "collisionType", detail: "box/circle/polygon" }, { name: "shape", detail: "shape alias" }, { name: "width", detail: "collision width" }, { name: "height", detail: "collision height" }, { name: "offsetX", detail: "offset x" }, { name: "offsetY", detail: "offset y" }, { name: "points", detail: "polygon points" }],
-  text: [{ name: "text", detail: "text content" }, { name: "value", detail: "text alias" }, { name: "color", detail: "text color" }, { name: "fontSize", detail: "font size" }, { name: "size", detail: "font size alias" }, { name: "fontFamily", detail: "font" }, { name: "font", detail: "font alias" }, { name: "align", detail: "left/center/right" }, { name: "shadow", detail: "shadow" }, { name: "outlineWidth", detail: "outline width" }, { name: "outlineColor", detail: "outline color" }],
-  animation: [{ name: "clipId", detail: "animation clip id" }, { name: "autoplay", detail: "play on run" }, { name: "playing", detail: "runtime playing" }, { name: "loop", detail: "loop" }, { name: "speed", detail: "speed multiplier" }, { name: "fps", detail: "legacy fps" }],
-  props: [{ name: "hp", detail: "custom hp example" }, { name: "damage", detail: "custom damage example" }, { name: "item_id", detail: "custom item id example" }],
-};
-
 export const SCRIPT_KEYWORDS = ["if", "elif", "else", "for", "while", "in", "range", "break", "continue", "return", "def", "pass", "True", "False", "None", "and", "or", "not", "is", "lambda"];
 
 // === METHOD-STYLE API ===
@@ -345,7 +431,7 @@ export const SCRIPT_METHODS: ApiMethod[] = [
   { name: "index", target: "array", detail: "first index of x", snippet: "(x)" },
   { name: "first", target: "array", detail: "first item" },
   { name: "last", target: "array", detail: "last item" },
-  { name: "join", target: "array", detail: "join with separator", snippet: '(sep)' },
+  { name: "join", target: "array", detail: "join with separator", snippet: "(sep)" },
   // String methods
   { name: "upper", target: "string", detail: "uppercase" },
   { name: "lower", target: "string", detail: "lowercase" },
