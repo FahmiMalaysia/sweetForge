@@ -773,7 +773,7 @@ export function execCallCasesB(name: string, args: any[], kwargs: Record<string,
         }
         if (args.length === 1 && !isObjVariant) {
           // position("Player") — name given as string → GET that obj's pos
-n          return { x: target.transform.x, y: target.transform.y };
+          return { x: target.transform.x, y: target.transform.y };
         }
         // position() — no args, no kwargs → GET self {x, y}
         return { x: target.transform.x, y: target.transform.y };
