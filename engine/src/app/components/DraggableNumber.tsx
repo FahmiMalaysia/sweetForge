@@ -1,5 +1,4 @@
-/* eslint-disable */
-import React, { useState, useEffect, useRef, useCallback } from "react";
+import React, { useState, useEffect, useRef, useCallback, lazy, Suspense } from "react";
 
 /**
  * DraggableNumber
@@ -9,7 +8,9 @@ import React, { useState, useEffect, useRef, useCallback } from "react";
  * - Drag label ke kanan → value tambah (+)
  * - Laju drag → perubahan besar (multiplicative velocity)
  * - Tap label → reset ke 0 (atau double-tap untuk default)
- * - Input boleh taip terus, blur akan parse sebagai float
+ * - TAP VALUE → buka NumberScrubPopup (nombor besar drag kiri/kanan + input
+ *   keyboard di bawah). Keyboard device TAK terbuka automatik — hanya bila
+ *   user tap input dalam popup. Ini UX mobile yang diminta user.
  *
  * Sensitivity:
  *  - 1px ≈ 1 step pada mulanya
@@ -20,6 +21,8 @@ import React, { useState, useEffect, useRef, useCallback } from "react";
  *  - min, max: clamp range
  *  - onCommit: dipanggil bila user release drag/blur input
  */
+const NumberScrubPopup = lazy(() => import("./NumberScrubPopup"));
+
 type Props = {
   /** data-tutorial anchor untuk Tutorial overlay (tiada kesan lain). */
   dataTutorial?: string;
@@ -62,10 +65,6 @@ export const DraggableNumber = ({
     ? precision
     : step >= 1 ? 1 : (step >= 0.1 ? 1 : 2);
 
-  // Local string untuk display semasa user taip - supaya boleh type "1.5" tanpa auto-round
-  const [displayVal, setDisplayVal] = useState(numVal.toFixed(decimals));
-  const [isFocused, setIsFocused] = useState(false);
-
   // Drag state
   const dragState = useRef({
     active: false,
@@ -75,7 +74,11 @@ export const DraggableNumber = ({
     lastTime: 0,
     velocity: 0, // px per ms
     pointerId: -1 as number,
+    moved: false,
   });
+
+  // Popup state — element yang di-tap (value button) jadi anchor popup.
+  const [popupAnchor, setPopupAnchor] = useState<HTMLElement | null>(null);
 
   // PERF: rAF-batch onChange semasa drag. pointermove boleh fire 60–120+
   // kali saat (mouse polling tinggi / touch). Sebelum ni, SETIAP event terus
@@ -104,20 +107,6 @@ export const DraggableNumber = ({
     if (rafIdRef.current !== null) cancelAnimationFrame(rafIdRef.current);
   }, []);
 
-  // Sync displayVal bila value luar berubah & bukan focus.
-  // LOOP FIX: guna functional setState dan return prev kalau string sama.
-  // Sebelum ni: setDisplayVal(numVal.toFixed(decimals)) selalu trigger re-render
-  // walaupun string sama, sebab React useState tak bail-out untuk string yang
-  // dibina baru setiap render (reference beza walaupun value sama). Ini buat
-  // effect jalan lagi sekali, dan kalau parent juga re-render sebab sebab lain,
-  // ia jadi infinite loop "Maximum update depth exceeded".
-  useEffect(() => {
-    if (!isFocused) {
-      const formatted = numVal.toFixed(decimals);
-      setDisplayVal(prev => prev === formatted ? prev : formatted);
-    }
-  }, [numVal, decimals, isFocused]);
-
   const clampVal = useCallback((v: number) => {
     if (min !== undefined && v < min) v = min;
     if (max !== undefined && v > max) v = max;
@@ -136,6 +125,7 @@ export const DraggableNumber = ({
       lastTime: performance.now(),
       velocity: 0,
       pointerId: e.pointerId,
+      moved: false,
     };
   };
 
@@ -143,6 +133,7 @@ export const DraggableNumber = ({
     if (!dragState.current.active) return;
     if (e.pointerId !== dragState.current.pointerId) return;
     const dx = e.clientX - dragState.current.startX;
+    if (Math.abs(dx) > 3) dragState.current.moved = true;
     const now = performance.now();
     const dt = Math.max(1, now - dragState.current.lastTime);
     const instV = (e.clientX - dragState.current.lastX) / dt;
@@ -194,53 +185,11 @@ export const DraggableNumber = ({
     if (onCommit) onCommit(clampVal(reset));
   };
 
-  const handleInputFocus = () => setIsFocused(true);
-
-  const handleInputChange = (e: React.ChangeEvent<HTMLInputElement>) => {
-    const raw = e.target.value;
-    setDisplayVal(raw);
-    // Apply live while typing when the value is a valid number. This makes
-    // Properties X/Y/W/H feel immediate instead of waiting for blur/Enter.
-    if (raw === "" || raw === "-" || raw === "." || raw === "-.") return;
-    const parsed = parseFloat(raw);
-    if (!isNaN(parsed) && isFinite(parsed)) {
-      onChange(clampVal(parsed));
-    }
-  };
-
-  const handleInputBlur = (e: React.FocusEvent<HTMLInputElement>) => {
-    setIsFocused(false);
-    const raw = e.target.value.trim();
-    const parsed = parseFloat(raw);
-    if (!isNaN(parsed) && isFinite(parsed)) {
-      const clamped = clampVal(parsed);
-      onChange(clamped);
-      if (onCommit) onCommit(clamped);
-    } else if (emptyToZero) {
-      // FIX: allow an empty field to mean 0 (instead of forcing a reset to the
-      // previous value). Lets the user clear the box then type e.g. "0.1".
-      const zero = clampVal(0);
-      onChange(zero);
-      if (onCommit) onCommit(zero);
-      setDisplayVal(zero.toFixed(decimals));
-    } else {
-      // Reset ke value asal
-      setDisplayVal(numVal.toFixed(decimals));
-    }
-  };
-
-  const handleInputKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
-    if (e.key === "Enter") {
-      e.currentTarget.blur();
-    } else if (e.key === "ArrowUp") {
-      e.preventDefault();
-      const next = clampVal(numVal + step);
-      onChange(next);
-    } else if (e.key === "ArrowDown") {
-      e.preventDefault();
-      const next = clampVal(numVal - step);
-      onChange(next);
-    }
+  // TAP VALUE → buka popup (bukan fokus input = buka keyboard device).
+  const openPopup = (e: React.MouseEvent<HTMLButtonElement>) => {
+    e.preventDefault();
+    e.stopPropagation();
+    setPopupAnchor(e.currentTarget);
   };
 
   return (
@@ -256,16 +205,31 @@ export const DraggableNumber = ({
       >
         {label}
       </div>
-      <input
-        type="text"
-        inputMode="decimal"
-        className="w-full bg-transparent text-[#e0e0e0] text-xs px-2 py-0.5 focus:outline-none font-mono"
-        value={isFocused ? displayVal : numVal.toFixed(decimals)}
-        onChange={handleInputChange}
-        onFocus={handleInputFocus}
-        onBlur={handleInputBlur}
-        onKeyDown={handleInputKeyDown}
-      />
+      <button
+        type="button"
+        onClick={openPopup}
+        title="Tap untuk popup: drag nombor ← → atau taip dengan keyboard"
+        className="w-full min-w-0 bg-transparent text-[#e0e0e0] text-xs px-2 py-0.5 text-left font-mono hover:bg-[#333]/50 active:bg-[#333] transition-colors cursor-pointer"
+      >
+        {numVal.toFixed(decimals)}
+      </button>
+      {popupAnchor && (
+        <Suspense fallback={null}>
+          <NumberScrubPopup
+            label={label}
+            value={numVal}
+            step={step}
+            min={min}
+            max={max}
+            decimals={decimals}
+            onChange={onChange}
+            onCommit={onCommit}
+            onClose={() => setPopupAnchor(null)}
+            anchorEl={popupAnchor}
+            emptyToZero={emptyToZero}
+          />
+        </Suspense>
+      )}
     </div>
   );
 };

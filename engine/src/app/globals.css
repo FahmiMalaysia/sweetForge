@@ -125,9 +125,13 @@ html, body {
    (.dot-round) retain their original border-radius.
    =========================================================================== */
 /* Blockscript (.blockscript-ui) dikecualikan supaya bentuk blok Scratch/Blockly
-   (bucu bulat, input pil bujur, bulatan kategori) dipaparkan 100% asli. */
+   (bucu bulat, input pil bujur, bulatan kategori) dipaparkan 100% asli.
+   Game UI controls (.game-ui-control — Toggle, Text Input, Dropdown, Tab,
+   Tooltip yang di-add ke scene) juga dikecualikan: radius mereka adalah
+   ARTWORK game (toggle pil, knob bulat, cornerRadius authored). Tanpa
+   pengecualian ini, editor papar kotak tapi Run papar bulat — tak WYSIWYG. */
 .sharp-ui,
-.sharp-ui *:not(.blockscript-ui):not(.blockscript-ui *) {
+.sharp-ui *:not(.blockscript-ui):not(.blockscript-ui *):not(.game-ui-control):not(.game-ui-control *) {
   border-radius: 0 !important;
 }
 /* Toggle switches keep their pill shape */

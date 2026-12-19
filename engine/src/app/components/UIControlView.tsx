@@ -62,7 +62,7 @@ export function UIControlView({
   if (config.kind === "toggle") {
     const checked = Boolean(value);
     return (
-      <div style={style} onPointerDown={stop} onMouseEnter={onEnter} onMouseLeave={onLeave}>
+      <div className="game-ui-control" style={style} onPointerDown={stop} onMouseEnter={onEnter} onMouseLeave={onLeave}>
         {config.label && <span style={{ flex: 1 }}>{config.label}</span>}
         <button type="button" role="switch" aria-checked={checked} disabled={!interactive || !!config.disabled}
           onClick={() => change(!checked)}
@@ -76,7 +76,7 @@ export function UIControlView({
   if (config.kind === "text_input") {
     const inputStyle: CSSProperties = { ...childStyle, flex: 1, width: "100%", height: "100%", color: config.textColor };
     return (
-      <div style={{ ...style, justifyContent: "stretch" }} onPointerDown={stop} onMouseEnter={onEnter} onMouseLeave={onLeave}>
+      <div className="game-ui-control" style={{ ...style, justifyContent: "stretch" }} onPointerDown={stop} onMouseEnter={onEnter} onMouseLeave={onLeave}>
         <input aria-label={config.label || "Text input"} disabled={!interactive || !!config.disabled} value={String(value ?? "")}
           placeholder={config.placeholder} onChange={(e) => change(e.target.value)}
           className="ui-control-input" style={{ ...inputStyle, "--ui-placeholder-color": config.placeholderColor || config.textColor } as CSSProperties} />
@@ -87,7 +87,7 @@ export function UIControlView({
   if (config.kind === "dropdown") {
     const selected = options.find((option) => option.value === String(value)) || options[0];
     return (
-      <div style={{ ...style, justifyContent: "stretch" }} onPointerDown={stop} onMouseEnter={onEnter} onMouseLeave={onLeave}>
+      <div className="game-ui-control" style={{ ...style, justifyContent: "stretch" }} onPointerDown={stop} onMouseEnter={onEnter} onMouseLeave={onLeave}>
         <Popover.Root open={open} onOpenChange={setOpen}>
           <Popover.Trigger asChild>
             <button type="button" aria-haspopup="listbox" aria-expanded={open} disabled={!interactive || !!config.disabled}
@@ -112,7 +112,7 @@ export function UIControlView({
   if (config.kind === "tab") {
     const current = String(value ?? options[0]?.value ?? "");
     return (
-      <div role="tablist" style={{ ...style, padding: 2, justifyContent: "stretch" }} onPointerDown={stop} onMouseEnter={onEnter} onMouseLeave={onLeave}>
+      <div role="tablist" className="game-ui-control" style={{ ...style, padding: 2, justifyContent: "stretch" }} onPointerDown={stop} onMouseEnter={onEnter} onMouseLeave={onLeave}>
         {options.map((option) => {
           const active = option.value === current;
           return <button key={option.value} type="button" role="tab" aria-selected={active} disabled={!interactive || !!config.disabled}
@@ -126,7 +126,7 @@ export function UIControlView({
   }
 
   return (
-    <div style={style} onPointerDown={stop} onMouseEnter={onEnter} onMouseLeave={onLeave}>
+    <div className="game-ui-control" style={style} onPointerDown={stop} onMouseEnter={onEnter} onMouseLeave={onLeave}>
       <span>{config.label}</span>
       {interactive && <div role="tooltip" style={{ position: "absolute", left: "50%", bottom: "calc(100% + 6px)", transform: "translateX(-50%)", whiteSpace: "normal", width: "max-content", maxWidth: 240, padding: config.padding, color: config.textColor, background: open || hovered ? config.backgroundColor : "transparent", border: `${config.borderWidth}px solid ${config.borderColor}`, borderRadius: config.cornerRadius, opacity: hovered ? config.opacity : 0, pointerEvents: "none", zIndex: 1000, fontFamily: config.fontFamily, fontSize: config.fontSize }}>{config.placeholder || config.label}</div>}
     </div>

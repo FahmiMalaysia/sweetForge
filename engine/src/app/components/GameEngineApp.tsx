@@ -57,6 +57,7 @@ import {
   removeClipPolygonVertex,
 } from "@/lib/clipGeometry";
 import FontSelector, { type FontAsset } from "./FontSelector";
+import FontFamilyField from "./FontFamilyField";
 import { DrawingEditor, type DrawAsset } from "./DrawingEditor";
 import { AnimationClipEditor } from "./AnimationClipEditor";
 import { ColorPickerButton } from "./CustomColorPicker";
@@ -6756,18 +6757,14 @@ const selectedObj = objects.find((o)=>o.id === selectedId) || null;
                             <div className="space-y-1">
                               <div className="flex items-center gap-2">
                                 <span className="text-[10px] text-[#888] flex-1">Inset (px)</span>
-                                <input
-                                  type="number"
+                                <DraggableNumber
+                                  className="w-24"
+                                  label="in"
+                                  value={insetValue}
+                                  onChange={(v) => updateSelectedObject({ clipInset: Math.max(0, Math.min(maxInset, Math.round(v))) })}
+                                  step={1}
                                   min={0}
                                   max={maxInset}
-                                  step={1}
-                                  value={insetValue}
-                                  onChange={(e) => {
-                                    const value = Number(e.target.value);
-                                    if (!Number.isFinite(value)) return;
-                                    updateSelectedObject({ clipInset: Math.max(0, Math.min(maxInset, value)) });
-                                  }}
-                                  className="bg-[#1e1e1e] border border-[#3a3a3a] rounded px-2 py-1 text-xs text-[#e0e0e0] outline-none w-16"
                                 />
                               </div>
                               <p className="text-[8px] text-[#666] leading-tight">
@@ -6842,22 +6839,46 @@ const selectedObj = objects.find((o)=>o.id === selectedId) || null;
                     {editTarget.type === "ui-control" && editTarget.uiControl && (() => {
                       const c = editTarget.uiControl!;
                       const patch = (next: any) => updateSelectedObject({ uiControl: { ...c, ...next } } as any);
+                      const selectCls = "w-20 min-w-0 max-w-[58%] shrink-0 bg-[#161616] border border-[#444] rounded px-1.5 py-1 text-[10px] text-white";
+                      const rowCls = "min-w-0 w-full flex items-center justify-between gap-2 text-[9px] text-[#aaa]";
+                      // Number fields — tap = NumberScrubPopup (drag nombor ←→ + keyboard input),
+                      // bukan terus buka keyboard device. Lihat DraggableNumber.
                       const field = (label: string, key: string, value: any, type = "text") => type === "color" ? (
-                        <label key={key} title={label} className="min-w-0 w-full flex items-center justify-between gap-2 text-[9px] text-[#aaa]">
+                        <label key={key} title={label} className={rowCls}>
                           <span className="min-w-0 truncate">{label}</span>
                           <ColorPickerButton color={typeof value === "string" && value ? value : "#ffffff"}
                             onChange={(color) => patch({ [key]: color })} className="shrink-0"
                             buttonClassName="!p-0 !border-0 !bg-transparent hover:!bg-transparent shadow-none" />
                         </label>
-                      ) : (
-                        <label key={key} title={label} className="min-w-0 w-full flex items-center justify-between gap-2 text-[9px] text-[#aaa]">
+                      ) : type === "number" ? (() => {
+                        const raw = value ?? "";
+                        const num = raw === "" || !Number.isFinite(Number(raw)) ? 0 : Number(raw);
+                        const isOpacity = key === "opacity";
+                        const isSize = ["fontSize", "contentGap", "padding", "borderWidth", "toggleWidth", "toggleHeight", "toggleKnobSize", "toggleRadius", "toggleInset", "cornerRadius", "tabIndicatorSize"].includes(key);
+                        return (
+                          <div key={key} className="min-w-0 w-full" title={label}>
+                            <DraggableNumber
+                              label={label}
+                              value={num}
+                              onChange={(v) => patch({ [key]: v })}
+                              step={isOpacity ? 0.1 : 1}
+                              precision={isOpacity ? 2 : undefined}
+                              min={isOpacity || isSize ? 0 : undefined}
+                              max={isOpacity ? 1 : undefined}
+                              emptyToZero
+                            />
+                          </div>
+                        );
+                      })() : (
+                        <label key={key} title={label} className={rowCls}>
                           <span className="min-w-0 flex-1 truncate">{label}</span>
-                          <input type={type} step={type === "number" ? "any" : undefined} value={value ?? ""} onChange={(e) => {
-                            const raw = e.currentTarget.value;
-                            patch({ [key]: type === "number" ? (raw === "" ? "" : Number(raw)) : raw });
-                          }} className="w-20 min-w-0 max-w-[58%] shrink-0 bg-[#161616] border border-[#444] rounded px-1.5 py-1 text-[10px] text-white" />
+                          <input type={type} value={value ?? ""} onChange={(e) => {
+                            patch({ [key]: e.currentTarget.value });
+                          }} className={selectCls} />
                         </label>
                       );
+                      const fontWeightStr = String(c.fontWeight || "400");
+                      const textAlignStr = String(c.textAlign || "center");
                       return <section className="min-w-0 max-w-full space-y-1.5 mb-2 p-2 bg-[#202020] border border-[#333] rounded" data-ui-control-properties>
                         <div className="text-[9px] font-bold uppercase tracking-wider text-[#c4a875]">Raw UI · {c.kind.replace("_", " ")}</div>
                         {field("Label", "label", c.label)}
@@ -6881,9 +6902,42 @@ const selectedObj = objects.find((o)=>o.id === selectedId) || null;
                           {field("Active", "activeColor", c.activeColor, "color")}
                           {field("Disabled", "disabledColor", c.disabledColor, "color")}
                           {field("Accent", "accentColor", c.accentColor, "color")}
-                          {field("Font", "fontFamily", c.fontFamily)}
+                          {/* Font — dropdown: engine fonts + installed (imported) fonts. */}
+                          <div className={rowCls} title="Font family">
+                            <span className="min-w-0 truncate">Font</span>
+                            <FontFamilyField
+                              value={c.fontFamily || "sans-serif"}
+                              fonts={fonts}
+                              onChange={(family) => patch({ fontFamily: family })}
+                              onImport={() => setShowFontSelector(true)}
+                            />
+                          </div>
                           {field("Font size", "fontSize", c.fontSize, "number")}
-                          {field("Font weight", "fontWeight", c.fontWeight || "400")}
+                          {/* Font weight — dropdown, bukan taip nama. */}
+                          <div className={rowCls} title="Font weight">
+                            <span className="min-w-0 truncate">Weight</span>
+                            <select value={fontWeightStr} onChange={(e) => patch({ fontWeight: e.target.value })} className={selectCls}>
+                              {!["100", "300", "400", "500", "600", "700", "800", "900"].includes(fontWeightStr) && <option value={fontWeightStr}>{fontWeightStr}</option>}
+                              <option value="100">Thin 100</option>
+                              <option value="300">Light 300</option>
+                              <option value="400">Normal 400</option>
+                              <option value="500">Medium 500</option>
+                              <option value="600">Semi 600</option>
+                              <option value="700">Bold 700</option>
+                              <option value="800">XBold 800</option>
+                              <option value="900">Black 900</option>
+                            </select>
+                          </div>
+                          {/* Text align — dropdown. */}
+                          <div className={rowCls} title="Text align">
+                            <span className="min-w-0 truncate">Align</span>
+                            <select value={textAlignStr} onChange={(e) => patch({ textAlign: e.target.value })} className={selectCls}>
+                              {!["left", "center", "right"].includes(textAlignStr) && <option value={textAlignStr}>{textAlignStr}</option>}
+                              <option value="left">Left</option>
+                              <option value="center">Center</option>
+                              <option value="right">Right</option>
+                            </select>
+                          </div>
                           {field("Content gap", "contentGap", c.contentGap ?? 8, "number")}
                           {field("Toggle W", "toggleWidth", c.toggleWidth ?? 34, "number")}
                           {field("Toggle H", "toggleHeight", c.toggleHeight ?? 20, "number")}
@@ -7831,9 +7885,10 @@ const selectedObj = objects.find((o)=>o.id === selectedId) || null;
                                       </div>
                                       <div className="flex items-center space-x-2">
                                         <span className="text-[10px] text-[#888] flex-1">Speed</span>
-                                        <input type="number" step="0.1" value={(comp as AnimationComponent).speed ?? 1}
-                                          onChange={(e) => updateComponent(comp.id, { speed: Number(e.target.value) || 1 })}
-                                          className="w-16 bg-[#1e1e1e] border border-[#3a3a3a] rounded px-2 py-1 text-xs text-[#e0e0e0] outline-none" />
+                                        <DraggableNumber className="w-20" label="×" value={(comp as AnimationComponent).speed ?? 1}
+                                          onChange={(v) => updateComponent(comp.id, { speed: v })}
+                                          onCommit={(v) => updateComponent(comp.id, { speed: v || 1 })}
+                                          step={0.1} precision={2} min={0} />
                                       </div>
                                       <button onClick={() => setShowAnimationEditor(true)} className="w-full bg-[#3a3a3a] hover:bg-[#4a4a4a] text-[#4a90e2] py-1 rounded text-[10px] uppercase font-bold tracking-wider">
                                         Animation Editor
@@ -7881,11 +7936,13 @@ const selectedObj = objects.find((o)=>o.id === selectedId) || null;
                                       </div>
                                       <div className="flex items-center space-x-2">
                                         <span className="text-[10px] text-[#888] flex-1">Size</span>
-                                        <input
-                                          type="number"
+                                        <DraggableNumber
+                                          className="w-20"
+                                          label="px"
                                           value={(comp as TextComponent).fontSize}
-                                          onChange={(e) => updateComponent(comp.id, { fontSize: Number(e.target.value) })}
-                                          className="bg-[#1e1e1e] border border-[#3a3a3a] rounded px-2 py-1 text-xs text-[#e0e0e0] outline-none w-16"
+                                          onChange={(v) => updateComponent(comp.id, { fontSize: Math.max(1, Math.round(v)) })}
+                                          step={1}
+                                          min={1}
                                         />
                                       </div>
                                       <div className="flex items-center space-x-2">
@@ -7957,33 +8014,34 @@ const selectedObj = objects.find((o)=>o.id === selectedId) || null;
                                       </div>
                                       <div className="flex items-center space-x-2">
                                         <span className="text-[10px] text-[#888] flex-1" title="-1 shows all characters; 0..N hides later chars without shifting layout">Visible Chars</span>
-                                        <input
-                                          type="number"
-                                          min={-1}
+                                        <DraggableNumber
+                                          className="w-20"
+                                          label="ch"
                                           value={(comp as TextComponent).visibleChars ?? -1}
-                                          onChange={(e) => updateComponent(comp.id, { visibleChars: Math.max(-1, Math.floor(Number(e.target.value) || 0)) })}
-                                          className="bg-[#1e1e1e] border border-[#3a3a3a] rounded px-2 py-1 text-xs text-[#e0e0e0] outline-none w-16"
+                                          onChange={(v) => updateComponent(comp.id, { visibleChars: Math.max(-1, Math.floor(v)) })}
+                                          step={1}
+                                          min={-1}
                                         />
                                       </div>
                                       <div className="flex items-center space-x-2">
                                         <span className="text-[10px] text-[#888] flex-1">Line / Spacing</span>
-                                        <input
-                                          type="number"
+                                        <DraggableNumber
+                                          className="w-16"
+                                          label="lh"
+                                          value={(comp as TextComponent).lineHeight ?? 1.25}
+                                          onChange={(v) => updateComponent(comp.id, { lineHeight: Math.max(0.5, Math.min(4, v)) })}
                                           step={0.1}
+                                          precision={2}
                                           min={0.5}
                                           max={4}
-                                          value={(comp as TextComponent).lineHeight ?? 1.25}
-                                          onChange={(e) => updateComponent(comp.id, { lineHeight: Number(e.target.value) || 1.25 })}
-                                          className="bg-[#1e1e1e] border border-[#3a3a3a] rounded px-1.5 py-1 text-xs text-[#e0e0e0] outline-none w-14"
-                                          title="Line height"
                                         />
-                                        <input
-                                          type="number"
-                                          step={0.5}
+                                        <DraggableNumber
+                                          className="w-16"
+                                          label="ls"
                                           value={(comp as TextComponent).letterSpacing ?? 0}
-                                          onChange={(e) => updateComponent(comp.id, { letterSpacing: Number(e.target.value) || 0 })}
-                                          className="bg-[#1e1e1e] border border-[#3a3a3a] rounded px-1.5 py-1 text-xs text-[#e0e0e0] outline-none w-14"
-                                          title="Letter spacing (px)"
+                                          onChange={(v) => updateComponent(comp.id, { letterSpacing: v })}
+                                          step={0.5}
+                                          precision={2}
                                         />
                                       </div>
                                       <label className="flex items-center gap-2 text-[10px] text-[#888]">
@@ -7997,12 +8055,13 @@ const selectedObj = objects.find((o)=>o.id === selectedId) || null;
                                       </label>
                                       <div className="flex items-center space-x-2">
                                         <span className="text-[10px] text-[#888] flex-1">Outline</span>
-                                        <input
-                                          type="number"
+                                        <DraggableNumber
+                                          className="w-16"
+                                          label="px"
                                           value={(comp as TextComponent).outlineWidth || 0}
-                                          onChange={(e) => updateComponent(comp.id, { outlineWidth: Number(e.target.value) })}
-                                          className="bg-[#1e1e1e] border border-[#3a3a3a] rounded px-2 py-1 text-xs text-[#e0e0e0] outline-none w-12"
-                                          placeholder="px"
+                                          onChange={(v) => updateComponent(comp.id, { outlineWidth: Math.max(0, v) })}
+                                          step={1}
+                                          min={0}
                                         />
                                         <ColorPickerButton
                                           color={(comp as TextComponent).outlineColor || "#000000"}
@@ -8011,25 +8070,12 @@ const selectedObj = objects.find((o)=>o.id === selectedId) || null;
                                       </div>
                                       <div className="flex items-center space-x-2">
                                         <span className="text-[10px] text-[#888] flex-1">Font</span>
-                                        <select
+                                        <FontFamilyField
                                           value={(comp as TextComponent).fontFamily || "sans-serif"}
-                                          onChange={(e) => updateComponent(comp.id, { fontFamily: e.target.value })}
-                                          className="bg-[#1e1e1e] border border-[#3a3a3a] rounded px-2 py-1 text-xs text-[#e0e0e0] outline-none"
-                                        >
-                                          <option value="Arial">Arial</option>
-                                          <option value="sans-serif">Sans Serif</option>
-                                          <option value="serif">Serif</option>
-                                          <option value="monospace">Monospace</option>
-                                          <option value="cursive">Cursive</option>
-                                          <option value="fantasy">Fantasy</option>
-                                          {fonts.length > 0 && (
-                                            <optgroup label="── Imported ──">
-                                              {fonts.map(f => (
-                                                <option key={f.id} value={f.family}>{f.name}</option>
-                                              ))}
-                                            </optgroup>
-                                          )}
-                                        </select>
+                                          fonts={fonts}
+                                          onChange={(family) => updateComponent(comp.id, { fontFamily: family })}
+                                          onImport={() => setShowFontSelector(true)}
+                                        />
                                         <button
                                           onClick={() => setShowFontSelector(true)}
                                           className="text-[9px] bg-[#4a90e2]/20 hover:bg-[#4a90e2]/40 text-[#4a90e2] px-1.5 py-0.5 rounded font-bold uppercase border border-[#4a90e2]/30 whitespace-nowrap"

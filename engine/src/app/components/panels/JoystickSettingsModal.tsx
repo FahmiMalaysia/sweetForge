@@ -7,6 +7,7 @@
 import { Database, X } from "lucide-react";
 import type { JoystickSetting } from "../../../lib/types";
 import { generateId, genUniqueId } from "@/lib/utils";
+import { DraggableNumber } from "../DraggableNumber";
 import { useModalClose } from "./useModalClose";
 
 type Props = {
@@ -87,54 +88,56 @@ export function JoystickSettingsModal({ open, onClose, joysticks, setJoysticks }
                   <div className="grid grid-cols-2 gap-2 text-xs text-[#ccc]">
                     <div className="flex flex-col">
                       <span className="text-[10px] uppercase text-[#888] font-bold mb-1">Base X</span>
-                      <input
-                        type="number"
-                        className="bg-[#222] border border-[#3a3a3a] rounded px-2 py-1 text-white"
+                      <DraggableNumber
+                        label="X"
                         value={joy.x}
-                        onChange={(e) => {
+                        onChange={(v) => {
                           const arr = [...joysticks];
-                          arr[jIdx] = { ...joy, x: Number(e.target.value) };
+                          arr[jIdx] = { ...joy, x: v };
                           setJoysticks(arr);
                         }}
+                        step={1}
                       />
                     </div>
                     <div className="flex flex-col">
                       <span className="text-[10px] uppercase text-[#888] font-bold mb-1">Base Y</span>
-                      <input
-                        type="number"
-                        className="bg-[#222] border border-[#3a3a3a] rounded px-2 py-1 text-white"
+                      <DraggableNumber
+                        label="Y"
                         value={joy.y}
-                        onChange={(e) => {
+                        onChange={(v) => {
                           const arr = [...joysticks];
-                          arr[jIdx] = { ...joy, y: Number(e.target.value) };
+                          arr[jIdx] = { ...joy, y: v };
                           setJoysticks(arr);
                         }}
+                        step={1}
                       />
                     </div>
                     <div className="flex flex-col">
                       <span className="text-[10px] uppercase text-[#888] font-bold mb-1">Base Size</span>
-                      <input
-                        type="number"
-                        className="bg-[#222] border border-[#3a3a3a] rounded px-2 py-1 text-white"
+                      <DraggableNumber
+                        label="px"
                         value={joy.size}
-                        onChange={(e) => {
+                        onChange={(v) => {
                           const arr = [...joysticks];
-                          arr[jIdx] = { ...joy, size: Number(e.target.value) };
+                          arr[jIdx] = { ...joy, size: Math.max(1, v) };
                           setJoysticks(arr);
                         }}
+                        step={1}
+                        min={1}
                       />
                     </div>
                     <div className="flex flex-col">
                       <span className="text-[10px] uppercase text-[#888] font-bold mb-1">Knob Size</span>
-                      <input
-                        type="number"
-                        className="bg-[#222] border border-[#3a3a3a] rounded px-2 py-1 text-white"
+                      <DraggableNumber
+                        label="px"
                         value={joy.knobSize}
-                        onChange={(e) => {
+                        onChange={(v) => {
                           const arr = [...joysticks];
-                          arr[jIdx] = { ...joy, knobSize: Number(e.target.value) };
+                          arr[jIdx] = { ...joy, knobSize: Math.max(1, v) };
                           setJoysticks(arr);
                         }}
+                        step={1}
+                        min={1}
                       />
                     </div>
                   </div>
