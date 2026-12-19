@@ -11,7 +11,7 @@ describe("createUIControlObject", () => {
     expect(object.components).toEqual([]);
     expect(object.children).toEqual([]);
     expect(object.transform.ui).toBe(true);
-    expect(object.transform.anchor).toBe("free");
+    expect(object.transform.anchor).toBe("mc");
     expect(object.uiControl?.borderColor).toBeTruthy();
     expect(object.uiControl?.fontFamily).toBeTruthy();
   });

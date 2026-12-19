@@ -311,13 +311,12 @@ export function createUIControlObject(
       sX: kind === "text_input" || kind === "dropdown" ? 220 : 140,
       sY: kind === "tooltip" ? 56 : 40,
       rot: 0,
-      anchor: "free",
+      anchor: "mc",
       ui: true,
     },
     color: config.backgroundColor,
     components: [],
     children: [],
-    visible: true,
     uiControl: config,
   };
 }

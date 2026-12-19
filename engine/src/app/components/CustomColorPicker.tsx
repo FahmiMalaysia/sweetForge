@@ -872,34 +872,53 @@ interface BtnProps {
 export function ColorPickerButton({ color, onChange, showAlpha = false, label, className = "", buttonClassName = "" }: BtnProps) {
   const [open, setOpen] = useState(false);
   const btnRef = useRef<HTMLDivElement>(null);
-  // Jangkal popup: left/top bila terbentang ke bawah, left/bottomAnchor bila flip ke atas.
-  const [pos, setPos] = useState<{ left: number; top: number; bottomAnchor: number; below: boolean } | null>(null);
+  // Portal pop-up dikekalkan dalam viewport, termasuk semasa inspector scroll.
+  const [pos, setPos] = useState<{ left: number; top: number; maxHeight: number } | null>(null);
+
+  const calculatePosition = () => {
+    const rect = btnRef.current?.getBoundingClientRect();
+    if (!rect) return null;
+    const viewport = window.visualViewport;
+    const vw = Math.max(1, Math.floor(viewport?.width || window.innerWidth));
+    const vh = Math.max(1, Math.floor(viewport?.height || window.innerHeight));
+    const maxHeight = Math.max(100, Math.min(POPUP_H, vh - 16));
+    const popupWidth = Math.min(POPUP_W, Math.max(100, vw - 16));
+    const left = Math.min(Math.max(8, rect.left), Math.max(8, vw - popupWidth - 8));
+    const spaceBelow = vh - rect.bottom - 8;
+    const spaceAbove = rect.top - 8;
+    const below = spaceBelow >= maxHeight || spaceBelow >= spaceAbove;
+    const top = below
+      ? Math.min(Math.max(8, rect.bottom + 6), vh - maxHeight - 8)
+      : Math.min(Math.max(8, rect.top - maxHeight - 6), vh - maxHeight - 8);
+    return { left, top, maxHeight };
+  };
 
   const openPopup = () => {
-    const el = btnRef.current;
-    if (!el) { setOpen(true); return; }
-    const r = el.getBoundingClientRect();
-    const vw = window.innerWidth;
-    const vh = window.innerHeight;
-    let left = Math.min(Math.max(8, r.left), Math.max(8, vw - POPUP_W - 8));
-    let below = true;
-    if (r.bottom + POPUP_H + 8 > vh && r.top - POPUP_H - 8 > 8) below = false;
-    setPos({ left, top: r.bottom + 6, bottomAnchor: r.top, below });
+    setPos(calculatePosition());
     setOpen(true);
   };
 
-  // ESC / resize / scroll (capture — termasuk scroll panel dalaman) menutup popup.
+  // Reposition the portal during nested-panel or device viewport scrolling.
   useEffect(() => {
     if (!open) return;
     const esc = (e: KeyboardEvent) => { if (e.key === "Escape") setOpen(false); };
-    const close = () => setOpen(false);
+    const reposition = () => {
+      const rect = btnRef.current?.getBoundingClientRect();
+      const vh = window.visualViewport?.height || window.innerHeight;
+      if (!rect || rect.bottom < 0 || rect.top > vh) { setOpen(false); return; }
+      setPos(calculatePosition());
+    };
     window.addEventListener("keydown", esc);
-    window.addEventListener("resize", close);
-    window.addEventListener("scroll", close, true);
+    window.addEventListener("resize", reposition);
+    window.addEventListener("scroll", reposition, true);
+    window.visualViewport?.addEventListener("resize", reposition);
+    window.visualViewport?.addEventListener("scroll", reposition);
     return () => {
       window.removeEventListener("keydown", esc);
-      window.removeEventListener("resize", close);
-      window.removeEventListener("scroll", close, true);
+      window.removeEventListener("resize", reposition);
+      window.removeEventListener("scroll", reposition, true);
+      window.visualViewport?.removeEventListener("resize", reposition);
+      window.visualViewport?.removeEventListener("scroll", reposition);
     };
   }, [open]);
 
@@ -918,7 +937,11 @@ export function ColorPickerButton({ color, onChange, showAlpha = false, label, c
         className="fixed z-[2000]"
         style={{
           left: pos ? pos.left : 0,
-          ...(pos && pos.below ? { top: pos.top } : pos ? { bottom: window.innerHeight - pos.bottomAnchor + 6 } : {}),
+          top: pos ? pos.top : 8,
+          width: `min(${POPUP_W}px, calc(100vw - 16px))`,
+          maxHeight: pos ? pos.maxHeight : "calc(100dvh - 16px)",
+          overflowY: "auto",
+          overscrollBehavior: "contain",
         }}
       >
         <div className="bg-[#2a2a2a] rounded-lg border border-[#3a3a3a] shadow-2xl overflow-hidden">

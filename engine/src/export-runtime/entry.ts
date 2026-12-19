@@ -1958,7 +1958,8 @@ export class StandaloneGame {
         control.style.color = ui.textColor || "#ffffff";
         control.style.border = `${Math.max(0, Number(ui.borderWidth) || 0)}px solid ${ui.borderColor || "#555555"}`;
         control.style.borderRadius = `${Math.max(0, Number(ui.cornerRadius) || 0)}px`;
-        control.style.opacity = String(Math.max(0, Math.min(1, Number(ui.opacity ?? 1))));
+        const uiOpacity = ui.opacity === "" || !Number.isFinite(Number(ui.opacity)) ? 1 : Number(ui.opacity ?? 1);
+        control.style.opacity = String(Math.max(0, Math.min(1, uiOpacity)));
         control.style.font = `${Math.max(1, Number(ui.fontSize) || 14)}px ${ui.fontFamily || "sans-serif"}`;
         control.style.fontWeight = String(ui.fontWeight || "400");
         control.style.textAlign = ui.textAlign || "center";
@@ -1978,10 +1979,19 @@ export class StandaloneGame {
           for (const option of opts) { const opt = document.createElement("option"); opt.value = String(option.value); opt.textContent = String(option.label); opt.style.background = ui.menuBackgroundColor || "#292929"; opt.style.color = ui.menuTextColor || "#fff"; select.appendChild(opt); }
           select.value = String(ui.value ?? opts[0]?.value ?? ""); select.addEventListener("change", () => { ui.value = select.value; }); control.appendChild(select);
         } else if (ui.kind === "toggle") {
+          const toggleWidth = ui.toggleWidth === "" || !Number.isFinite(Number(ui.toggleWidth)) ? 34 : Number(ui.toggleWidth);
+          const toggleHeight = ui.toggleHeight === "" || !Number.isFinite(Number(ui.toggleHeight)) ? 20 : Number(ui.toggleHeight);
+          const knobSize = ui.toggleKnobSize === "" || !Number.isFinite(Number(ui.toggleKnobSize)) ? 16 : Number(ui.toggleKnobSize);
+          const toggleInset = ui.toggleInset === "" || !Number.isFinite(Number(ui.toggleInset)) ? 2 : Number(ui.toggleInset);
+          const toggleRadius = ui.toggleRadius === "" || !Number.isFinite(Number(ui.toggleRadius)) ? 99 : Number(ui.toggleRadius);
+          if (ui.label) { const label = document.createElement("span"); label.textContent = String(ui.label); label.style.flex = "1"; label.style.textAlign = ui.textAlign || "left"; control.appendChild(label); }
           const button = document.createElement("button"); button.type = "button"; button.disabled = !!ui.disabled; button.setAttribute("role", "switch");
-          let checked = !!ui.value; const paint = () => { button.textContent = `${ui.label || "Toggle"}  ${checked ? "ON" : "OFF"}`; button.style.background = checked ? (ui.activeColor || ui.accentColor || "#4a90e2") : (ui.backgroundColor || "#292929"); };
-          button.style.cssText = `width:${Number(ui.toggleWidth) || 34}px;height:${Number(ui.toggleHeight) || 20}px;padding:${Number(ui.toggleInset) || 0}px;border:0;border-radius:${Number(ui.toggleRadius) || 99}px;color:${ui.textColor || "#fff"};font:inherit;cursor:pointer`;
-          button.addEventListener("click", () => { checked = !checked; ui.value = checked; button.setAttribute("aria-checked", String(checked)); paint(); }); button.setAttribute("aria-checked", String(checked)); paint(); control.appendChild(button);
+          let checked = !!ui.value;
+          button.style.cssText = `width:${toggleWidth}px;height:${toggleHeight}px;padding:${toggleInset}px;border:0;border-radius:${toggleRadius}px;flex:none;cursor:${ui.disabled ? "default" : "pointer"}`;
+          const knob = document.createElement("span");
+          knob.style.cssText = `display:block;width:${knobSize}px;height:${knobSize}px;border-radius:${toggleRadius}px;background:${ui.knobColor || ui.textColor || "#fff"};transition:transform 120ms`;
+          const paint = () => { button.style.background = checked ? ui.accentColor || "#4a90e2" : ui.disabledColor || "#777"; knob.style.transform = checked ? `translateX(${Math.max(0, toggleWidth - knobSize - 2 * toggleInset)}px)` : "translateX(0)"; button.setAttribute("aria-checked", String(checked)); };
+          button.appendChild(knob); button.addEventListener("click", () => { checked = !checked; ui.value = checked; paint(); }); paint(); control.appendChild(button);
         } else if (ui.kind === "tab") {
           let current = String(ui.value ?? opts[0]?.value ?? "");
           const tabButtons: Array<{ button: HTMLButtonElement; value: string }> = [];

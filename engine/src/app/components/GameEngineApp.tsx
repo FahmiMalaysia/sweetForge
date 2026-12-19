@@ -60,6 +60,7 @@ import FontSelector, { type FontAsset } from "./FontSelector";
 import { DrawingEditor, type DrawAsset } from "./DrawingEditor";
 import { AnimationClipEditor } from "./AnimationClipEditor";
 import { ColorPickerButton } from "./CustomColorPicker";
+import { DraftTextarea } from "./DraftTextarea";
 import { ScriptIcon, NodeIcon, SceneIcon, BlocksIcon } from "./Icons";
 import { parseScript, runEvent, extractFunctions, migrateNodesToCode, type Program } from "@/lib/scriptEngine";
 import { cn, generateId, dedupeObjectIds, DUMMY_COLORS, genUniqueId } from "@/lib/utils";
@@ -6841,21 +6842,32 @@ const selectedObj = objects.find((o)=>o.id === selectedId) || null;
                     {editTarget.type === "ui-control" && editTarget.uiControl && (() => {
                       const c = editTarget.uiControl!;
                       const patch = (next: any) => updateSelectedObject({ uiControl: { ...c, ...next } } as any);
-                      const field = (label: string, key: string, value: any, type = "text") => (
-                        <label className="flex items-center justify-between gap-2 text-[9px] text-[#aaa]">
-                          <span>{label}</span><input type={type} value={value ?? ""} onChange={(e) => patch({ [key]: type === "number" ? Number(e.target.value) : e.target.value })}
-                            className="w-28 bg-[#161616] border border-[#444] rounded px-1.5 py-1 text-[10px] text-white" />
+                      const field = (label: string, key: string, value: any, type = "text") => type === "color" ? (
+                        <label key={key} title={label} className="min-w-0 w-full flex items-center justify-between gap-2 text-[9px] text-[#aaa]">
+                          <span className="min-w-0 truncate">{label}</span>
+                          <ColorPickerButton color={typeof value === "string" && value ? value : "#ffffff"}
+                            onChange={(color) => patch({ [key]: color })} className="shrink-0"
+                            buttonClassName="!p-0 !border-0 !bg-transparent hover:!bg-transparent shadow-none" />
+                        </label>
+                      ) : (
+                        <label key={key} title={label} className="min-w-0 w-full flex items-center justify-between gap-2 text-[9px] text-[#aaa]">
+                          <span className="min-w-0 flex-1 truncate">{label}</span>
+                          <input type={type} step={type === "number" ? "any" : undefined} value={value ?? ""} onChange={(e) => {
+                            const raw = e.currentTarget.value;
+                            patch({ [key]: type === "number" ? (raw === "" ? "" : Number(raw)) : raw });
+                          }} className="w-20 min-w-0 max-w-[58%] shrink-0 bg-[#161616] border border-[#444] rounded px-1.5 py-1 text-[10px] text-white" />
                         </label>
                       );
-                      return <section className="space-y-1.5 mb-2 p-2 bg-[#202020] border border-[#333] rounded" data-ui-control-properties>
+                      return <section className="min-w-0 max-w-full space-y-1.5 mb-2 p-2 bg-[#202020] border border-[#333] rounded" data-ui-control-properties>
                         <div className="text-[9px] font-bold uppercase tracking-wider text-[#c4a875]">Raw UI · {c.kind.replace("_", " ")}</div>
                         {field("Label", "label", c.label)}
                         {(c.kind === "text_input" || c.kind === "tooltip") && field(c.kind === "tooltip" ? "Tooltip text" : "Placeholder", "placeholder", c.placeholder)}
                         {c.kind === "toggle" && <label className="flex items-center gap-2 text-[9px] text-[#aaa]"><input type="checkbox" checked={Boolean(c.value)} onChange={(e) => patch({ value: e.target.checked })} /> Initial ON</label>}
                         {(c.kind === "text_input" || c.kind === "dropdown" || c.kind === "tab") && field("Initial value", "value", c.value)}
-                        {(c.kind === "dropdown" || c.kind === "tab") && <label className="block text-[9px] text-[#aaa]">Options (one per line: label | value)
-                          <textarea value={(c.options || []).map((x) => `${x.label} | ${x.value}`).join("\n")} onChange={(e) => patch({ options: e.target.value.split("\n").filter(Boolean).map((line) => { const i = line.indexOf("|"); const label = (i < 0 ? line : line.slice(0, i)).trim(); const value = (i < 0 ? line : line.slice(i + 1)).trim(); return { label, value }; }) })}
-                            className="mt-1 w-full h-20 bg-[#161616] border border-[#444] rounded p-1.5 font-mono text-[9px] text-white" />
+                        {(c.kind === "dropdown" || c.kind === "tab") && <label className="block min-w-0 text-[9px] text-[#aaa]">Options (one per line: label | value)
+                          <DraftTextarea ariaLabel="UI control options" value={(c.options || []).map((x) => `${x.label} | ${x.value}`).join("\n")}
+                            onChange={(draft) => patch({ options: draft.split("\n").filter(Boolean).map((line) => { const i = line.indexOf("|"); const label = (i < 0 ? line : line.slice(0, i)).trim(); const value = (i < 0 ? line : line.slice(i + 1)).trim(); return { label, value }; }) })}
+                            className="mt-1 block w-full min-w-0 h-20 resize-y bg-[#161616] border border-[#444] rounded p-1.5 font-mono text-[9px] text-white" />
                         </label>}
                         {c.kind === "tooltip" && field("Target object ID", "targetObjectId", c.targetObjectId || "")}
                         <div className="grid grid-cols-2 gap-1.5">
@@ -6897,7 +6909,7 @@ const selectedObj = objects.find((o)=>o.id === selectedId) || null;
                         <div className="space-y-1.5 mb-2 pb-2 border-b border-[#1a1a1a]">
                           <div className="text-[9px] font-bold uppercase tracking-wider text-[#4a90e2]">Grid Layout</div>
                           <div className="flex space-x-1">
-                            <DraggableNumber label="Columns" value={gr.columns ?? 3} onChange={(v) => upd({ columns: Math.max(1, Math.round(v)) })} step={1} emptyToZero />
+                            <DraggableNumber label="Columns" value={gr.columns ?? 3} onChange={(v) => upd({ columns: Math.max(1, Math.round(v)) })} step={1} />
                             <div className="flex items-center gap-1">
                               <span className="text-[10px] text-[#888]">Align</span>
                               <button onClick={() => upd({ align: "start" })}
@@ -6911,12 +6923,12 @@ const selectedObj = objects.find((o)=>o.id === selectedId) || null;
                             </div>
                           </div>
                           <div className="flex space-x-1">
-                            <DraggableNumber label="Cell W" value={gr.cellW ?? 64} onChange={(v) => upd({ cellW: Math.max(1, v) })} step={1} emptyToZero />
-                            <DraggableNumber label="Cell H" value={gr.cellH ?? 64} onChange={(v) => upd({ cellH: Math.max(1, v) })} step={1} emptyToZero />
+                            <DraggableNumber label="Cell W" value={gr.cellW ?? 64} onChange={(v) => upd({ cellW: Math.max(1, v) })} step={1} />
+                            <DraggableNumber label="Cell H" value={gr.cellH ?? 64} onChange={(v) => upd({ cellH: Math.max(1, v) })} step={1} />
                           </div>
                           <div className="flex space-x-1">
-                            <DraggableNumber label="Gap X" value={gr.gapX ?? 8} onChange={(v) => upd({ gapX: Math.max(0, v) })} step={1} emptyToZero />
-                            <DraggableNumber label="Gap Y" value={gr.gapY ?? 8} onChange={(v) => upd({ gapY: Math.max(0, v) })} step={1} emptyToZero />
+                            <DraggableNumber label="Gap X" value={gr.gapX ?? 8} onChange={(v) => upd({ gapX: Math.max(0, v) })} step={1} />
+                            <DraggableNumber label="Gap Y" value={gr.gapY ?? 8} onChange={(v) => upd({ gapY: Math.max(0, v) })} step={1} />
                           </div>
                           <div className="pt-2 mt-1 border-t border-[#333] space-y-1.5" data-grid-repeat-properties>
                             <div className="text-[9px] font-bold uppercase tracking-wider text-[#c4a875]">Template + Data Repeat</div>
@@ -6931,10 +6943,10 @@ const selectedObj = objects.find((o)=>o.id === selectedId) || null;
                                 <input value={gr.repeat.sourcePath || "self.grid.repeat.data"} onChange={(e) => upd({ repeat: { ...gr.repeat, sourcePath: e.target.value } })} placeholder="self.props.items" className="mt-0.5 w-full bg-[#161616] border border-[#444] rounded px-1.5 py-1 text-[9px] text-white" />
                               </label>
                               <label className="block text-[9px] text-[#aaa]">Inline data (JSON array; optional if using source path)
-                                <textarea value={JSON.stringify(gr.repeat.data || [], null, 2)} onChange={(e) => { try { const v = JSON.parse(e.target.value); if (Array.isArray(v)) upd({ repeat: { ...gr.repeat, data: v } }); } catch { /* preserve last valid array while editing */ } }} className="mt-0.5 w-full h-20 bg-[#161616] border border-[#444] rounded p-1.5 font-mono text-[9px] text-white" />
+                                <DraftTextarea ariaLabel="Grid repeat data JSON" value={JSON.stringify(gr.repeat.data || [], null, 2)} onChange={(draft) => { try { const v = JSON.parse(draft); if (Array.isArray(v)) upd({ repeat: { ...gr.repeat, data: v } }); } catch { /* keep draft text visible while JSON is incomplete */ } }} className="mt-0.5 block w-full min-w-0 h-20 resize-y bg-[#161616] border border-[#444] rounded p-1.5 font-mono text-[9px] text-white" />
                               </label>
                               <label className="block text-[9px] text-[#aaa]">Bindings (one per line: template.path | item.path)
-                                <textarea value={(gr.repeat.bindings || []).map((b: any) => `${b.targetPath} | ${b.sourcePath}`).join("\n")} onChange={(e) => upd({ repeat: { ...gr.repeat, bindings: e.target.value.split("\n").filter(Boolean).map((line: string) => { const i = line.indexOf("|"); return { targetPath: (i < 0 ? line : line.slice(0, i)).trim(), sourcePath: (i < 0 ? "" : line.slice(i + 1)).trim() }; }).filter((b: any) => b.targetPath && b.sourcePath) } })} placeholder="self.name | title" className="mt-0.5 w-full h-14 bg-[#161616] border border-[#444] rounded p-1.5 font-mono text-[9px] text-white" />
+                                <DraftTextarea ariaLabel="Grid repeat bindings" value={(gr.repeat.bindings || []).map((b: any) => `${b.targetPath} | ${b.sourcePath}`).join("\n")} onChange={(draft) => upd({ repeat: { ...gr.repeat, bindings: draft.split("\n").filter(Boolean).map((line: string) => { const i = line.indexOf("|"); return { targetPath: (i < 0 ? line : line.slice(0, i)).trim(), sourcePath: (i < 0 ? "" : line.slice(i + 1)).trim() }; }).filter((b: any) => b.targetPath && b.sourcePath) } })} placeholder="self.name | title" className="mt-0.5 block w-full min-w-0 h-14 resize-y bg-[#161616] border border-[#444] rounded p-1.5 font-mono text-[9px] text-white" />
                               </label>
                               <label className="flex items-center justify-between text-[9px] text-[#aaa]">Stable key field<input value={gr.repeat.keyField || ""} onChange={(e) => upd({ repeat: { ...gr.repeat, keyField: e.target.value || undefined } })} className="w-32 bg-[#161616] border border-[#444] rounded px-1 py-1 text-[9px] text-white" /></label>
                             </>}

@@ -3,6 +3,7 @@
 import { useState } from "react";
 import type { CSSProperties } from "react";
 import type { UIControlConfig } from "@/lib/types";
+import * as Popover from "@radix-ui/react-popover";
 
 /** Renders a single raw UI primitive; appearance comes only from its config. */
 export function UIControlView({
@@ -19,6 +20,7 @@ export function UIControlView({
   const [open, setOpen] = useState(false);
   const change = (next: string | boolean) => { setValue(next); onChange?.(next); };
   const options = config.options || [];
+  const numeric = (raw: unknown, fallback: number) => raw === "" || raw == null || !Number.isFinite(Number(raw)) ? fallback : Number(raw);
   const style: CSSProperties = {
     boxSizing: "border-box",
     width: "100%",
@@ -27,16 +29,16 @@ export function UIControlView({
     display: "flex",
     alignItems: "center",
     justifyContent: "center",
-    gap: config.contentGap ?? 8,
+    gap: numeric(config.contentGap, 8),
     overflow: "visible",
-    padding: config.padding,
+    padding: numeric(config.padding, 8),
     color: config.textColor,
     background: hovered ? config.hoverColor : config.backgroundColor,
-    border: `${Math.max(0, config.borderWidth)}px solid ${config.borderColor}`,
-    borderRadius: config.cornerRadius,
-    opacity: config.opacity,
+    border: `${Math.max(0, numeric(config.borderWidth, 1))}px solid ${config.borderColor}`,
+    borderRadius: Math.max(0, numeric(config.cornerRadius, 4)),
+    opacity: Math.max(0, Math.min(1, numeric(config.opacity, 1))),
     fontFamily: config.fontFamily,
-    fontSize: config.fontSize,
+    fontSize: Math.max(1, numeric(config.fontSize, 14)),
     fontWeight: config.fontWeight || "400",
     textAlign: config.textAlign || "center",
     lineHeight: 1.2,
@@ -64,8 +66,8 @@ export function UIControlView({
         {config.label && <span style={{ flex: 1 }}>{config.label}</span>}
         <button type="button" role="switch" aria-checked={checked} disabled={!interactive || !!config.disabled}
           onClick={() => change(!checked)}
-          style={{ width: config.toggleWidth ?? 34, height: config.toggleHeight ?? 20, padding: config.toggleInset ?? 2, border: 0, borderRadius: config.toggleRadius ?? 99, background: checked ? config.accentColor : config.disabledColor, cursor: interactive ? "pointer" : "default" }}>
-          <span style={{ display: "block", width: config.toggleKnobSize ?? 16, height: config.toggleKnobSize ?? 16, borderRadius: config.toggleRadius ?? 99, background: config.knobColor || config.textColor, transform: checked ? `translateX(${Math.max(0, (config.toggleWidth ?? 34) - (config.toggleKnobSize ?? 16) - 2 * (config.toggleInset ?? 2))}px)` : "translateX(0)", transition: "transform 120ms" }} />
+          style={{ width: numeric(config.toggleWidth, 34), height: numeric(config.toggleHeight, 20), padding: numeric(config.toggleInset, 2), border: 0, borderRadius: numeric(config.toggleRadius, 99), background: checked ? config.accentColor : config.disabledColor, cursor: interactive ? "pointer" : "default" }}>
+          <span style={{ display: "block", width: numeric(config.toggleKnobSize, 16), height: numeric(config.toggleKnobSize, 16), borderRadius: numeric(config.toggleRadius, 99), background: config.knobColor || config.textColor, transform: checked ? `translateX(${Math.max(0, numeric(config.toggleWidth, 34) - numeric(config.toggleKnobSize, 16) - 2 * numeric(config.toggleInset, 2))}px)` : "translateX(0)", transition: "transform 120ms" }} />
         </button>
       </div>
     );
@@ -86,16 +88,23 @@ export function UIControlView({
     const selected = options.find((option) => option.value === String(value)) || options[0];
     return (
       <div style={{ ...style, justifyContent: "stretch" }} onPointerDown={stop} onMouseEnter={onEnter} onMouseLeave={onLeave}>
-        <button type="button" aria-haspopup="listbox" aria-expanded={open} disabled={!interactive || !!config.disabled}
-          onClick={() => setOpen((v) => !v)}
-          style={{ ...childStyle, width: "100%", height: "100%", display: "flex", justifyContent: "space-between", alignItems: "center", textAlign: "left", color: config.textColor, cursor: "pointer" }}>
-          <span>{selected?.label || config.placeholder || config.label}</span><span aria-hidden="true">▾</span>
-        </button>
-        {open && <div role="listbox" style={{ position: "absolute", zIndex: 2000, left: -config.borderWidth, right: -config.borderWidth, top: "100%", maxHeight: 220, overflowY: "auto", background: config.menuBackgroundColor || config.backgroundColor, color: config.menuTextColor || config.textColor, border: `${Math.max(0, config.borderWidth)}px solid ${config.borderColor}`, borderRadius: config.cornerRadius }}>
-          {options.map((option) => <button key={option.value} type="button" role="option" aria-selected={option.value === String(value)}
-            onClick={() => { change(option.value); setOpen(false); }}
-            style={{ display: "block", width: "100%", padding: config.padding, border: 0, textAlign: "left", color: config.menuTextColor || config.textColor, background: option.value === String(value) ? config.activeColor : config.menuBackgroundColor || config.backgroundColor, fontFamily: config.fontFamily, fontSize: config.fontSize, cursor: "pointer" }}>{option.label}</button>)}
-        </div>}
+        <Popover.Root open={open} onOpenChange={setOpen}>
+          <Popover.Trigger asChild>
+            <button type="button" aria-haspopup="listbox" aria-expanded={open} disabled={!interactive || !!config.disabled}
+              style={{ ...childStyle, width: "100%", height: "100%", display: "flex", justifyContent: "space-between", alignItems: "center", textAlign: "left", color: config.textColor, cursor: interactive && !config.disabled ? "pointer" : "default" }}>
+              <span>{selected?.label || config.placeholder || config.label}</span><span aria-hidden="true">▾</span>
+            </button>
+          </Popover.Trigger>
+          <Popover.Portal>
+            <Popover.Content role="listbox" side="bottom" align="start" sideOffset={4} collisionPadding={8}
+              onPointerDown={stop}
+              style={{ zIndex: 2147483000, width: "var(--radix-popover-trigger-width)", maxWidth: "calc(100vw - 16px)", maxHeight: "min(240px, calc(100dvh - 16px))", overflowY: "auto", overscrollBehavior: "contain", background: config.menuBackgroundColor || config.backgroundColor, color: config.menuTextColor || config.textColor, border: `${Math.max(0, numeric(config.borderWidth, 1))}px solid ${config.borderColor}`, borderRadius: numeric(config.cornerRadius, 4), boxShadow: "0 8px 28px rgba(0,0,0,.45)" }}>
+              {options.map((option) => <button key={option.value} type="button" role="option" aria-selected={option.value === String(value)}
+                onClick={() => { change(option.value); setOpen(false); }}
+                style={{ display: "block", width: "100%", padding: numeric(config.padding, 8), border: 0, textAlign: config.textAlign || "left", color: config.menuTextColor || config.textColor, background: option.value === String(value) ? config.activeColor : config.menuBackgroundColor || config.backgroundColor, fontFamily: config.fontFamily, fontSize: numeric(config.fontSize, 14), fontWeight: config.fontWeight || "400", cursor: config.disabled ? "default" : "pointer" }}>{option.label}</button>)}
+            </Popover.Content>
+          </Popover.Portal>
+        </Popover.Root>
       </div>
     );
   }
