@@ -188,6 +188,7 @@ interface RunPreviewProps {
     eventType: string,
     targetObjId?: string,
     condition?: (n: any) => boolean,
+    targetName?: string,
   ) => void;
   handleStopRun: () => void;
   isPaused?: boolean;
@@ -321,6 +322,21 @@ export function RunPreview({
     startScrollX: number;
     startScrollY: number;
   } | null>(null);
+
+  // UI CONTROL EVENTS (v2.0.14) — set globals sebelum dispatch supaya
+  // resolveEventArg dapat nama control untuk filter `on ui_change("btn"):`.
+  // Globals `ui_control_name`/`ui_control_value` ialah nilai script-friendly.
+  const fireUIControlEvent = (eventType: string, objName: string, value: string | boolean) => {
+    const runState: any = runStateRef.current;
+    if (runState?.globals) {
+      runState.globals.ui_control_name = objName;
+      runState.globals.ui_control_value = value;
+      runState.globals._lastUiControlName = objName;
+      runState.globals._lastUiControlValue = value;
+    }
+    executeScripts(eventType);
+  };
+
 
   // PERF: throttle touchmove executeScripts to at most ONCE per RAF.
   // Mobile browsers fire pointermove up to 120Hz — each call to
@@ -535,7 +551,7 @@ export function RunPreview({
           // lagi menaikkan UI native Chrome/Android: selection highlight,
           // callout "simpan imej/kongsi", dan tap-highlight biru.
           // `touch-none` (touch-action: none) + `select-none` sudah pada
-          // className; inline props ini menambung selebihnya merentas
+          // className; inline props ini menambang selebihnya merentas
           // browser/WebView (iOS callout + tap highlight tiada utility).
           userSelect: "none",
           WebkitUserSelect: "none",
@@ -1009,7 +1025,7 @@ export function RunPreview({
                 {(obj as any).type === "tilemap" && previewMode === "debugrun" && showCollisionOverlay && (
                   <TilemapCollisionOutline data={(obj as any).tilemap} />
                 )}
-                {uiControl && <UIControlView config={uiControl} onChange={(value) => { uiControl.value = value; }} />}
+                {uiControl && <UIControlView config={uiControl} onChange={(value) => { uiControl.value = value; fireUIControlEvent("event_ui_change", obj.name, value); }} onFocus={() => fireUIControlEvent("event_ui_focus", obj.name, uiControl.value)} onBlur={() => fireUIControlEvent("event_ui_blur", obj.name, uiControl.value)} onSubmit={() => fireUIControlEvent("event_ui_submit", obj.name, uiControl.value)} />}
                 {spriteComp && spriteComp.assetUrl && (
                   spriteComp.tile ? (
                     <TiledSprite
@@ -1261,7 +1277,7 @@ export function RunPreview({
                   {(child as any).type === "tilemap" && previewMode === "debugrun" && showCollisionOverlay && (
                     <TilemapCollisionOutline data={(child as any).tilemap} />
                   )}
-                  {childUIControl && <UIControlView config={childUIControl} onChange={(value) => { childUIControl.value = value; }} />}
+                  {childUIControl && <UIControlView config={childUIControl} onChange={(value) => { childUIControl.value = value; fireUIControlEvent("event_ui_change", child.name, value); }} onFocus={() => fireUIControlEvent("event_ui_focus", child.name, childUIControl.value)} onBlur={() => fireUIControlEvent("event_ui_blur", child.name, childUIControl.value)} onSubmit={() => fireUIControlEvent("event_ui_submit", child.name, childUIControl.value)} />}
                   {childSprite && childSprite.assetUrl ? (
                     childSprite.tile ? (
                       <TiledSprite
