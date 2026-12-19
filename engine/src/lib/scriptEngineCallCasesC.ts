@@ -139,7 +139,7 @@ export function execCallCasesC(name: string, args: any[], kwargs: Record<string,
       //     Default (0, 0) = player di center screen (lama, hardcode).
       //   deadzone: radius dalam mana player boleh gerak TANPA camera follow.
       //     Contoh: deadzone=100 → camera tak gerak selagi player dalam 100px dari
-n      //     camera target. Bagus untuk platformer — camera tak jitter bila player
+      //     camera target. Bagus untuk platformer — camera tak jitter bila player
       //     gerak sikit. Default 0 (always follow).
       //   limit_x, limit_y: BOUNDARY clamp — camera tidak boleh melepasi nilai ini.
       //     Berguna untuk platformer dengan saiz dunia tetap (camera tak tunjuk
@@ -564,7 +564,7 @@ n      //     camera target. Bagus untuk platformer — camera tak jitter bila p
       // Mirip Godot SceneStreaming — preload scene lain tanpa unload scene semasa.
       // Berguna untuk map besar: preload chunk sebelum player sampai.
       // Scene dimuat secara async (simulasi delay), progress di-track di
-n      // ctx.loadingProgress. Bila siap, signal callback di-fire via event_load_scene.
+      // ctx.loadingProgress. Bila siap, signal callback di-fire via event_load_scene.
       const sceneName = String(args[0] || "");
       const signalName = String(kwargs.signal || kwargs.on_loaded || `${sceneName}_loaded`);
       if (!sceneName) return;
@@ -683,7 +683,7 @@ n      // ctx.loadingProgress. Bila siap, signal callback di-fire via event_load
     case "play_anim": {
       const clipName = String(args[0] || "");
       // Script-only child (node Script bawah sprite) → animasi main pada
-n      // PARENT sprite, bukan pada node script (yang tak nampak).
+      // PARENT sprite, bukan pada node script (yang tak nampak).
       return playAnimationOn(ctx, resolveAnimSelfTarget(ctx), clipName, kwargs);
     }
     case "play_anim_obj": {
@@ -804,7 +804,7 @@ n      // PARENT sprite, bukan pada node script (yang tak nampak).
     case "print_debug": {
       // print_debug supports two modes:
       //   print_debug("hp", g.hp)                       -> watch mode: hp = 100
-n      //   print_debug("kanan/kiri: ", kanan, "/", kiri) -> line mode: kanan/kiri: false/false
+      //   print_debug("kanan/kiri: ", kanan, "/", kiri) -> line mode: kanan/kiri: false/false
       if (args.length === 0) return;
 
       const plain = (v: any): string => {
@@ -875,7 +875,7 @@ n      //   print_debug("kanan/kiri: ", kanan, "/", kiri) -> line mode: kanan/ki
     // ====== DYNAMIC GETTERS ======
     // Baca VALUE dari object lain — supaya variable boleh pegang dynamic data, bukan static.
     // Contoh: g.enemy_x = get_position_x("enemy")  ← ambik position real-time
-n    case "get_text": {
+    case "get_text": {
       // get_text("hp_bar") → return text content from object
       const targetName = String(args[0] || "");
       const target = findObjectByName(ctx, targetName);
