@@ -252,12 +252,10 @@ export function createTextObject(
  * this is one ordinary hierarchy object with an editable UIControlConfig; it
  * intentionally does not synthesize decorative child objects.
  */
-export function createUIControlObject(
-  kind: UIControlKind,
-  index: number,
-  existingIds?: string[],
-  existingNames?: string[],
-): RenderObject {
+/** Default UIControlConfig per kind — digunakan oleh editor (createUIControlObject)
+ *  DAN runtime script (ui_control()/add_component("obj","ui")) supaya kedua-dua
+ *  permukaan berkongsi nilai lalai yang sama. */
+export function createUIControlConfig(kind: UIControlKind): UIControlConfig {
   const labels: Record<UIControlKind, string> = {
     toggle: "Toggle",
     text_input: "Text Input",
@@ -266,7 +264,7 @@ export function createUIControlObject(
     tooltip: "Tooltip",
   };
   const label = labels[kind];
-  const config: UIControlConfig = {
+  return {
     kind,
     label,
     value: kind === "toggle" ? false : kind === "dropdown" || kind === "tab" ? "option_1" : "",
@@ -301,6 +299,22 @@ export function createUIControlObject(
     disabledColor: "#777777",
     accentColor: "#4a90e2",
   };
+}
+
+export function createUIControlObject(
+  kind: UIControlKind,
+  index: number,
+  existingIds?: string[],
+  existingNames?: string[],
+): RenderObject {
+  const label = ({
+    toggle: "Toggle",
+    text_input: "Text Input",
+    dropdown: "Dropdown",
+    tab: "Tab",
+    tooltip: "Tooltip",
+  } as Record<UIControlKind, string>)[kind];
+  const config: UIControlConfig = createUIControlConfig(kind);
   return {
     id: generateId(existingIds),
     name: existingNames ? createUniqueName(label, existingNames) : `${label} ${index + 1}`,

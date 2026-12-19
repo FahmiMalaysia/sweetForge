@@ -14,9 +14,9 @@
  *    dan suggest fix dynamically.
  *
  * OUTPUT FORMAT (Python-style):
- *   Line 12: expected ':', got '('
- *     12 |   if x == 5
- *                  ^
+ *   Line 12: expected ':', got '(' 
+ *     12 |   if x == 5 
+ *                  ^ 
  *   Tip: Python guna `:` selepas if/while/for/def, bukan `{` macam JavaScript.
  *
  * CONTOH ERROR YANG DETECTED:
@@ -199,6 +199,11 @@ const KNOWN_FUNCTIONS = [
   "play_anim", "stop_anim",
   // Getters
   "get_position_x", "get_position_y", "get_velocity_x", "get_velocity_y",
+  // Component & UI Control families (v2.0.14)
+  "sprite", "sprite_obj", "rigidbody", "rigidbody_obj", "collision", "collision_obj",
+  "text", "text_obj", "animation", "animation_obj",
+  "ui_control", "ui_control_obj", "ui_control_by_id", "ui_value", "set_ui_value", "close_keyboard",
+  "add_component", "remove_component", "has_component", "component_obj", "component_count",
 ];
 
 /**
