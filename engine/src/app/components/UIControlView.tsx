@@ -9,10 +9,18 @@ import * as Popover from "@radix-ui/react-popover";
 export function UIControlView({
   config,
   onChange,
+  onFocus,
+  onBlur,
+  onSubmit,
   interactive = true,
 }: {
   config: UIControlConfig;
   onChange?: (value: string | boolean) => void;
+  /** Runtime script events (v2.0.14) — ui_focus / ui_blur / ui_submit. */
+  onFocus?: () => void;
+  onBlur?: () => void;
+  /** Text input confirmed (Enter key). */
+  onSubmit?: () => void;
   interactive?: boolean;
 }) {
   const [hovered, setHovered] = useState(false);
@@ -79,6 +87,9 @@ export function UIControlView({
       <div className="game-ui-control" style={{ ...style, justifyContent: "stretch" }} onPointerDown={stop} onMouseEnter={onEnter} onMouseLeave={onLeave}>
         <input aria-label={config.label || "Text input"} disabled={!interactive || !!config.disabled} value={String(value ?? "")}
           placeholder={config.placeholder} onChange={(e) => change(e.target.value)}
+          onFocus={() => { if (interactive) onFocus?.(); }}
+          onBlur={() => { if (interactive) onBlur?.(); }}
+          onKeyDown={(e) => { if (interactive && (e.key === "Enter" || e.key === "Done")) { e.preventDefault(); onSubmit?.(); onBlur?.(); (e.target as HTMLInputElement).blur(); } }}
           className="ui-control-input" style={{ ...inputStyle, "--ui-placeholder-color": config.placeholderColor || config.textColor } as CSSProperties} />
       </div>
     );

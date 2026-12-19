@@ -9,6 +9,7 @@ import {
   OBJECT_PROPERTIES,
   PROPERTY_GROUPS,
 } from "@/lib/scriptApiRegistry";
+import { createComponent, createUIControlConfig } from "@/lib/objectFactories";
 
 const guideText = SCRIPT_GUIDE_CHAPTERS.flatMap((chapter) => [
   chapter.id,
@@ -49,6 +50,39 @@ describe("Scripting Guide API coverage", () => {
     expect(guideText).toContain("position_obj");
     expect(guideText).toContain("screen_space");
     expect(guideText).toContain('create("localStorage.EnemyTemplate")');
+  });
+
+  it("covers every schema field of the UI control and component defaults", () => {
+    // "Apa yang wujud di Properties itulah yang script boleh kawal" —
+    // setiap field schema MESTI ada entri dalam PROPERTY_GROUPS supaya
+    // ia boleh dikawal melalui kod (ui_control/sprite/text/... dan
+    // set_property). Bila field baharu ditambah pada schema/factory,
+    // test ini GAGAL sehingga entri registry didaftarkan.
+    const uiConfig = createUIControlConfig("toggle");
+    const uiNames = new Set(PROPERTY_GROUPS.uiControl.map((p) => p.name));
+    for (const key of Object.keys(uiConfig)) {
+      expect(uiNames.has(key), `uiControl.${key} mesti didaftarkan dalam PROPERTY_GROUPS`).toBe(true);
+    }
+    const transformSample = { x: 0, y: 0, sX: 1, sY: 1, rot: 0, opacity: 1, z: 0, ui: false, anchor: "free", visible: true };
+    const transformNames = new Set(PROPERTY_GROUPS.transform.map((p) => p.name));
+    for (const key of Object.keys(transformSample)) {
+      expect(transformNames.has(key), `transform.${key} mesti didaftarkan dalam PROPERTY_GROUPS`).toBe(true);
+    }
+    const groupByType: Record<string, string> = {
+      sprite: "sprite",
+      rigidbody: "rigidbody",
+      collision: "collision",
+      text: "text",
+      animation: "animation",
+    };
+    for (const [type, group] of Object.entries(groupByType)) {
+      const comp = createComponent(type as any);
+      const names = new Set(PROPERTY_GROUPS[group].map((p) => p.name));
+      for (const key of Object.keys(comp)) {
+        if (key === "id" || key === "type") continue;
+        expect(names.has(key), `${group}.${key} mesti didaftarkan dalam PROPERTY_GROUPS`).toBe(true);
+      }
+    }
   });
 
   it("documents the logical resolution switch syntax and keeps it separate from device orientation lock", () => {
