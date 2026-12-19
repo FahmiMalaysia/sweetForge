@@ -434,7 +434,7 @@ export type RenderObject = {
   /** Object type — "clip"/"node"/"scroll"/"grid"/"parallax" for special
    *  containers, undefined for regular objects (backward compatible).
    *  "scene" = live reference to another scene (sceneInstance config). */
-  type?: "clip" | "node" | "scroll" | "grid" | "parallax" | "localStorage" | "scene" | "tilemap" | "text";
+  type?: "clip" | "node" | "scroll" | "grid" | "parallax" | "localStorage" | "scene" | "tilemap" | "text" | "ui-control";
   /** TILEMAP (v1.6.0) — data lapisan petak untuk type="tilemap" (lib/tilemap). */
   tilemap?: import("./tilemap").TilemapData;
   transform: Transform;
@@ -448,6 +448,8 @@ export type RenderObject = {
   parentId?: string | null;
   /** User-defined runtime/editor properties for scripts: player.props.hp = 100 */
   props?: Record<string, any>;
+  /** Optional raw UI primitive; its appearance is authored in Properties. */
+  uiControl?: UIControlConfig;
   /** Tags for queries/collision filters: #enemy, #ground */
   tags?: string[];
   /** Optional physics/render layer name. Default: "default" */
@@ -550,7 +552,84 @@ export interface GridConfig {
   gapY: number;
   /** Horizontal alignment of the whole grid within the container. */
   align?: "start" | "center";
+  /** Optional data-driven repeat source; omitted = current manual-child mode. */
+  repeat?: GridRepeatConfig;
 };
+
+/**
+ * Optional data-driven Grid mode. A child marked as `templateObjectId` is a
+ * single authorable scene template; runtime/editor preview instantiate it for
+ * each item from `sourcePath`, applying explicit property bindings. The
+ * template itself remains in the hierarchy and editable in Properties.
+ */
+export interface GridRepeatConfig {
+  /** Dot path from the grid object (for example `self.props.items`). */
+  sourcePath: string;
+  /** ID of the one child object used as the repeated template. */
+  templateObjectId: string;
+  /** Optional stable field used to identify entries across refreshes. */
+  keyField?: string;
+  /** Optional inline data list; sourcePath can instead point to any object props path. */
+  data?: any[];
+  /** Map template object property paths to fields on each data item. */
+  bindings: GridRepeatBinding[];
+}
+
+export interface GridRepeatBinding {
+  /** Target path relative to the template root, e.g. `Icon.sprite.assetUrl`. */
+  targetPath: string;
+  /** Source path relative to the current item, e.g. `icon`. */
+  sourcePath: string;
+}
+
+export type UIControlKind = "toggle" | "text_input" | "dropdown" | "tab" | "tooltip";
+
+export interface UIControlOption {
+  label: string;
+  value: string;
+}
+
+/**
+ * Raw, property-driven runtime control. This stores authored appearance and
+ * behavior as data on a normal scene object; controls are not prebuilt widget
+ * trees, so every visual token can be edited by the developer.
+ */
+export interface UIControlConfig {
+  kind: UIControlKind;
+  label: string;
+  value: string | boolean;
+  placeholder?: string;
+  placeholderColor?: string;
+  menuBackgroundColor?: string;
+  menuTextColor?: string;
+  options?: UIControlOption[];
+  targetObjectId?: string;
+  disabled?: boolean;
+  /** Common, fully authored visual properties. */
+  backgroundColor: string;
+  textColor: string;
+  borderColor: string;
+  borderWidth: number;
+  cornerRadius: number;
+  padding: number;
+  fontFamily: string;
+  fontSize: number;
+  fontWeight?: string;
+  textAlign?: "left" | "center" | "right";
+  contentGap?: number;
+  toggleWidth?: number;
+  toggleHeight?: number;
+  toggleKnobSize?: number;
+  toggleRadius?: number;
+  toggleInset?: number;
+  knobColor?: string;
+  tabIndicatorSize?: number;
+  opacity: number;
+  hoverColor: string;
+  activeColor: string;
+  disabledColor: string;
+  accentColor: string;
+}
 export interface JoystickSetting {
   id: string;
   name: string;

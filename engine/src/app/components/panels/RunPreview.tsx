@@ -44,6 +44,7 @@ import { getWheelDebugInfo, physicsColliderOutline } from "@/lib/physicsWorld";
 import { WheelTravelGizmo } from "../WheelTravelGizmo";
 import { TilemapView } from "../TilemapView";
 import { RichTextView } from "../RichTextView";
+import { UIControlView } from "../UIControlView";
 import { getTilemapCollisionCached, normalizeTilemapData } from "@/lib/tilemap";
 import { worldRectToTilemapViewport } from "@/lib/tilemapRender";
 import { isNativeCapacitor } from "@/lib/capacitor";
@@ -774,6 +775,7 @@ export function RunPreview({
             const textComp = obj.components?.find(
               (c) => c.type === "text",
             ) as TextComponent;
+            const uiControl = obj.uiControl;
             // Anchor stretch resolves the object rectangle to the actual
             // visible viewport. It must also override image contain mode;
             // otherwise the element is full-screen but the bitmap leaves gaps.
@@ -1007,6 +1009,7 @@ export function RunPreview({
                 {(obj as any).type === "tilemap" && previewMode === "debugrun" && showCollisionOverlay && (
                   <TilemapCollisionOutline data={(obj as any).tilemap} />
                 )}
+                {uiControl && <UIControlView config={uiControl} onChange={(value) => { uiControl.value = value; }} />}
                 {spriteComp && spriteComp.assetUrl && (
                   spriteComp.tile ? (
                     <TiledSprite
@@ -1065,6 +1068,7 @@ export function RunPreview({
               const childParallaxF = childParallax.get(child.id) || { x: 1, y: 1 };
               const childSprite = child.components?.find((c: any) => c.type === "sprite");
               const childText = child.components?.find((c: any) => c.type === "text");
+              const childUIControl = child.uiControl;
               const forceChildFill = child.transform.anchor === "stretch";
               const childBg = getSpriteBackgroundColor(childSprite);
               // Apply the nearest Clip/Scroll ancestor in the child's local
@@ -1257,6 +1261,7 @@ export function RunPreview({
                   {(child as any).type === "tilemap" && previewMode === "debugrun" && showCollisionOverlay && (
                     <TilemapCollisionOutline data={(child as any).tilemap} />
                   )}
+                  {childUIControl && <UIControlView config={childUIControl} onChange={(value) => { childUIControl.value = value; }} />}
                   {childSprite && childSprite.assetUrl ? (
                     childSprite.tile ? (
                       <TiledSprite

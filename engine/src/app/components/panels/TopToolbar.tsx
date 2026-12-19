@@ -154,6 +154,7 @@ interface TopToolbarProps {
   onOpenResources?: () => void;
   onAddSprite?: () => void;
   onAddText?: () => void;
+  onAddUIControl?: (kind: import("@/lib/types").UIControlKind) => void;
   onAddNode?: () => void;
   onAddLocalStorage?: () => void;
   localStorageExists?: boolean;
@@ -584,11 +585,15 @@ export function TopToolbar(props: TopToolbarProps) {
             </>
           )}
         </div>
-        <div className="font-bold text-[#aaaaaa] ml-4 text-xs">
+        <div
+          data-project-name
+          title={project.name || "Mobile 2D Engine"}
+          className="font-bold text-[#aaaaaa] ml-4 text-xs min-w-0 max-w-[clamp(48px,14vw,180px)] truncate whitespace-nowrap"
+        >
           {project.name || "Mobile 2D Engine"}
         </div>
       </div>
-      <div className="absolute left-[50%] translate-x-[-50%] flex items-center gap-1.5">
+      <div className="absolute left-[50%] translate-x-[-50%] z-10 flex items-center gap-1.5 max-w-[40vw]">
         {/* Undo / Redo — di sebelah kiri butang Scene */}
         {(props.onUndo || props.onRedo) && (
           <div className="flex items-center bg-[#1e1e1e] border border-[#333] p-0.5 rounded">
@@ -781,7 +786,7 @@ export function TopToolbar(props: TopToolbarProps) {
           )}
         </div>
       </div>
-      <div className="flex space-x-2 items-center">
+      <div className="relative z-20 flex space-x-2 items-center shrink-0">
         <AddObjectButton
           onOpen={onOpenAddObjectMenu}
           open={showAddObjectMenu}
@@ -796,6 +801,7 @@ export function TopToolbar(props: TopToolbarProps) {
             }
           }}
           onAddText={() => { setShowAddObjectMenu(false); if (onAddText) onAddText(); }}
+          onAddUIControl={(kind) => { setShowAddObjectMenu(false); props.onAddUIControl?.(kind); }}
           onAddScript={() => { setShowAddObjectMenu(false); addScriptObject(); }}
           onAddScriptBlocks={() => { setShowAddObjectMenu(false); if (addScriptBlocksObject) addScriptBlocksObject(); }}
           onAddNode={() => { setShowAddObjectMenu(false); if (onAddNode) onAddNode(); }}

@@ -141,3 +141,10 @@ html, body {
 .sharp-ui .dot-round {
   border-radius: 9999px !important;
 }
+
+/* Raw game UI controls: placeholder text follows authored Properties color. */
+.ui-control-input::placeholder {
+  color: var(--ui-placeholder-color, currentColor);
+  opacity: 1;
+}
+.sweetforge-ui-input::placeholder { color: var(--placeholder-color, currentColor); opacity: 1; }

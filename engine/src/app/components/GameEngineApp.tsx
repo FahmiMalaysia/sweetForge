@@ -79,6 +79,7 @@ import {
   createCubeObject,
   createSpriteObject,
   createTextObject,
+  createUIControlObject,
   createScriptObject,
   createScriptBlocksObject,
   createSceneInstanceObject,
@@ -87,7 +88,7 @@ import {
   maybeAddCollisionForRigidbody,
 } from "@/lib/objectFactories";
 import { compressImage } from "../lib/imageUtils";
-import { Transform, ComponentType, BaseComponent, AnimationComponent, CollisionComponent, RigidbodyComponent, SpriteComponent, TextComponent, WheelComponent, EntityComponent, GlobalVariableType, GlobalVariable, BlockType, ScriptNode, ScriptWire, ScriptComponent, RenderObject, JoystickSetting, AnchorPreset, AnimationClip } from "../../lib/types";
+import { Transform, ComponentType, BaseComponent, AnimationComponent, CollisionComponent, RigidbodyComponent, SpriteComponent, TextComponent, WheelComponent, EntityComponent, GlobalVariableType, GlobalVariable, BlockType, ScriptNode, ScriptWire, ScriptComponent, RenderObject, JoystickSetting, AnchorPreset, AnimationClip, UIControlKind } from "../../lib/types";
 import { BLOCK_DEFS } from "../../lib/engine_constants";
 import { evalExpr } from "../../lib/evalUtils";
 import { SimpleAudioPlayer } from "./SimpleAudioPlayer";
@@ -104,6 +105,7 @@ import { WheelTravelGizmo } from "./WheelTravelGizmo";
 import { ToolsMenu } from "./panels/ToolsMenu";
 import { TilemapView } from "./TilemapView";
 import { RichTextView } from "./RichTextView";
+import { UIControlView } from "./UIControlView";
 import { TilemapPalette, TilemapPaintLayer, createInitialTilePaintState, type TilePaintState } from "./panels/TilemapEditor";
 import {
   createTilemapData,
@@ -4428,6 +4430,19 @@ const selectedObj = objects.find((o)=>o.id === selectedId) || null;
               addTextObject();
             }
           }}
+          onAddUIControl={(kind: UIControlKind) => {
+            const targetId = effectiveAddDestination === "child" ? addChildTarget?.id : undefined;
+            if (targetId && findByIdInTree(objects, targetId)?.obj?.type === "scene") return;
+            const names = targetId ? childObjectNames(targetId) : rootObjectNames();
+            const object = createUIControlObject(kind, objects.length, collectObjectIds(), names) as RenderObject;
+            if (targetId) {
+              setObjects((prev) => addChildToTree(prev, targetId, object));
+              selectAddedChild(targetId, object.id);
+            } else {
+              setObjects((prev) => [...prev, object]);
+              selectRootObject(object.id);
+            }
+          }}
           onAddNode={() => {
             if (effectiveAddDestination === "child" && addChildTarget) {
               addChildNodeToTarget(addChildTarget.id);
@@ -4856,6 +4871,7 @@ const selectedObj = objects.find((o)=>o.id === selectedId) || null;
                         />
                       );
                     })()}
+                    {obj.uiControl && <UIControlView config={obj.uiControl} interactive={false} />}
                     {/* Visual for the sprite */}
                     {spriteComp && spriteComp.assetUrl ? (
                       spriteComp.tile ? (
@@ -5678,6 +5694,7 @@ const selectedObj = objects.find((o)=>o.id === selectedId) || null;
                           />
                         );
                       })()}
+                      {child.uiControl && <UIControlView config={child.uiControl} interactive={false} />}
                       {childSprite && childSprite.assetUrl ? (
                         childSprite.tile ? (
                           <TiledSprite
@@ -6820,6 +6837,58 @@ const selectedObj = objects.find((o)=>o.id === selectedId) || null;
                       );
                     })()}
 
+                    {/* Raw UI primitive — every visible style token is authored here. */}
+                    {editTarget.type === "ui-control" && editTarget.uiControl && (() => {
+                      const c = editTarget.uiControl!;
+                      const patch = (next: any) => updateSelectedObject({ uiControl: { ...c, ...next } } as any);
+                      const field = (label: string, key: string, value: any, type = "text") => (
+                        <label className="flex items-center justify-between gap-2 text-[9px] text-[#aaa]">
+                          <span>{label}</span><input type={type} value={value ?? ""} onChange={(e) => patch({ [key]: type === "number" ? Number(e.target.value) : e.target.value })}
+                            className="w-28 bg-[#161616] border border-[#444] rounded px-1.5 py-1 text-[10px] text-white" />
+                        </label>
+                      );
+                      return <section className="space-y-1.5 mb-2 p-2 bg-[#202020] border border-[#333] rounded" data-ui-control-properties>
+                        <div className="text-[9px] font-bold uppercase tracking-wider text-[#c4a875]">Raw UI · {c.kind.replace("_", " ")}</div>
+                        {field("Label", "label", c.label)}
+                        {(c.kind === "text_input" || c.kind === "tooltip") && field(c.kind === "tooltip" ? "Tooltip text" : "Placeholder", "placeholder", c.placeholder)}
+                        {c.kind === "toggle" && <label className="flex items-center gap-2 text-[9px] text-[#aaa]"><input type="checkbox" checked={Boolean(c.value)} onChange={(e) => patch({ value: e.target.checked })} /> Initial ON</label>}
+                        {(c.kind === "text_input" || c.kind === "dropdown" || c.kind === "tab") && field("Initial value", "value", c.value)}
+                        {(c.kind === "dropdown" || c.kind === "tab") && <label className="block text-[9px] text-[#aaa]">Options (one per line: label | value)
+                          <textarea value={(c.options || []).map((x) => `${x.label} | ${x.value}`).join("\n")} onChange={(e) => patch({ options: e.target.value.split("\n").filter(Boolean).map((line) => { const i = line.indexOf("|"); const label = (i < 0 ? line : line.slice(0, i)).trim(); const value = (i < 0 ? line : line.slice(i + 1)).trim(); return { label, value }; }) })}
+                            className="mt-1 w-full h-20 bg-[#161616] border border-[#444] rounded p-1.5 font-mono text-[9px] text-white" />
+                        </label>}
+                        {c.kind === "tooltip" && field("Target object ID", "targetObjectId", c.targetObjectId || "")}
+                        <div className="grid grid-cols-2 gap-1.5">
+                          {field("Background", "backgroundColor", c.backgroundColor, "color")}
+                          {field("Text", "textColor", c.textColor, "color")}
+                          {field("Placeholder", "placeholderColor", c.placeholderColor || "#999999", "color")}
+                          {field("Menu background", "menuBackgroundColor", c.menuBackgroundColor || c.backgroundColor, "color")}
+                          {field("Menu text", "menuTextColor", c.menuTextColor || c.textColor, "color")}
+                          {field("Border", "borderColor", c.borderColor, "color")}
+                          {field("Hover", "hoverColor", c.hoverColor, "color")}
+                          {field("Active", "activeColor", c.activeColor, "color")}
+                          {field("Disabled", "disabledColor", c.disabledColor, "color")}
+                          {field("Accent", "accentColor", c.accentColor, "color")}
+                          {field("Font", "fontFamily", c.fontFamily)}
+                          {field("Font size", "fontSize", c.fontSize, "number")}
+                          {field("Font weight", "fontWeight", c.fontWeight || "400")}
+                          {field("Content gap", "contentGap", c.contentGap ?? 8, "number")}
+                          {field("Toggle W", "toggleWidth", c.toggleWidth ?? 34, "number")}
+                          {field("Toggle H", "toggleHeight", c.toggleHeight ?? 20, "number")}
+                          {field("Knob size", "toggleKnobSize", c.toggleKnobSize ?? 16, "number")}
+                          {field("Toggle radius", "toggleRadius", c.toggleRadius ?? 99, "number")}
+                          {field("Toggle inset", "toggleInset", c.toggleInset ?? 2, "number")}
+                          {field("Knob color", "knobColor", c.knobColor || c.textColor, "color")}
+                          {field("Tab indicator", "tabIndicatorSize", c.tabIndicatorSize ?? 2, "number")}
+                          {field("Padding", "padding", c.padding, "number")}
+                          {field("Border width", "borderWidth", c.borderWidth, "number")}
+                          {field("Radius", "cornerRadius", c.cornerRadius, "number")}
+                          {field("Opacity", "opacity", c.opacity, "number")}
+                        </div>
+                        <label className="flex items-center gap-2 text-[9px] text-[#aaa]"><input type="checkbox" checked={!!c.disabled} onChange={(e) => patch({ disabled: e.target.checked })} /> Disabled</label>
+                      </section>;
+                    })()}
+
                     {/* GRID OBJECT PROPERTIES — type="grid". Auto-layout children. */}
                     {editTarget.type === "grid" && (() => {
                       const gr = (editTarget as any).grid || { columns: 3, cellW: 64, cellH: 64, gapX: 8, gapY: 8 };
@@ -6849,9 +6918,28 @@ const selectedObj = objects.find((o)=>o.id === selectedId) || null;
                             <DraggableNumber label="Gap X" value={gr.gapX ?? 8} onChange={(v) => upd({ gapX: Math.max(0, v) })} step={1} emptyToZero />
                             <DraggableNumber label="Gap Y" value={gr.gapY ?? 8} onChange={(v) => upd({ gapY: Math.max(0, v) })} step={1} emptyToZero />
                           </div>
-                          <p className="text-[8px] text-[#666] leading-tight">
-                            Children auto-layout by index. Child X/Y = offset within its cell.
-                          </p>
+                          <div className="pt-2 mt-1 border-t border-[#333] space-y-1.5" data-grid-repeat-properties>
+                            <div className="text-[9px] font-bold uppercase tracking-wider text-[#c4a875]">Template + Data Repeat</div>
+                            <p className="text-[8px] text-[#777]">Generate an item per data row; Grid Layout above only positions children.</p>
+                            <label className="flex items-center justify-between text-[9px] text-[#aaa]">Template
+                              <select value={gr.repeat?.templateObjectId || ""} onChange={(e) => upd({ repeat: e.target.value ? { ...(gr.repeat || {}), templateObjectId: e.target.value, sourcePath: gr.repeat?.sourcePath || "self.grid.repeat.data", data: gr.repeat?.data || [], bindings: gr.repeat?.bindings || [] } : undefined })} className="w-32 bg-[#161616] border border-[#444] rounded px-1 py-1 text-[9px] text-white">
+                                <option value="">Manual children</option>{(editTarget.children || []).map((child: any) => <option key={child.id} value={child.id}>{child.name}</option>)}
+                              </select>
+                            </label>
+                            {gr.repeat?.templateObjectId && <>
+                              <label className="block text-[9px] text-[#aaa]">Data source path
+                                <input value={gr.repeat.sourcePath || "self.grid.repeat.data"} onChange={(e) => upd({ repeat: { ...gr.repeat, sourcePath: e.target.value } })} placeholder="self.props.items" className="mt-0.5 w-full bg-[#161616] border border-[#444] rounded px-1.5 py-1 text-[9px] text-white" />
+                              </label>
+                              <label className="block text-[9px] text-[#aaa]">Inline data (JSON array; optional if using source path)
+                                <textarea value={JSON.stringify(gr.repeat.data || [], null, 2)} onChange={(e) => { try { const v = JSON.parse(e.target.value); if (Array.isArray(v)) upd({ repeat: { ...gr.repeat, data: v } }); } catch { /* preserve last valid array while editing */ } }} className="mt-0.5 w-full h-20 bg-[#161616] border border-[#444] rounded p-1.5 font-mono text-[9px] text-white" />
+                              </label>
+                              <label className="block text-[9px] text-[#aaa]">Bindings (one per line: template.path | item.path)
+                                <textarea value={(gr.repeat.bindings || []).map((b: any) => `${b.targetPath} | ${b.sourcePath}`).join("\n")} onChange={(e) => upd({ repeat: { ...gr.repeat, bindings: e.target.value.split("\n").filter(Boolean).map((line: string) => { const i = line.indexOf("|"); return { targetPath: (i < 0 ? line : line.slice(0, i)).trim(), sourcePath: (i < 0 ? "" : line.slice(i + 1)).trim() }; }).filter((b: any) => b.targetPath && b.sourcePath) } })} placeholder="self.name | title" className="mt-0.5 w-full h-14 bg-[#161616] border border-[#444] rounded p-1.5 font-mono text-[9px] text-white" />
+                              </label>
+                              <label className="flex items-center justify-between text-[9px] text-[#aaa]">Stable key field<input value={gr.repeat.keyField || ""} onChange={(e) => upd({ repeat: { ...gr.repeat, keyField: e.target.value || undefined } })} className="w-32 bg-[#161616] border border-[#444] rounded px-1 py-1 text-[9px] text-white" /></label>
+                            </>}
+                          </div>
+                          <p className="text-[8px] text-[#666] leading-tight">Children auto-layout by index. Child X/Y = offset within its cell.</p>
                         </div>
                       );
                     })()}

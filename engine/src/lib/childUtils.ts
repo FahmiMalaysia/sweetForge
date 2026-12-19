@@ -222,6 +222,70 @@ export function applyRenderInterpolation<T extends { obj: any; worldX: number; w
   return flat;
 }
 
+function getPathValue(root: any, path: string): any {
+  const parts = String(path || "").replace(/^self\./, "").replace(/^props\./, "props.").split(".").filter(Boolean);
+  let value = root;
+  for (const part of parts) {
+    if (part === "self") continue;
+    if (part === "props" && value === root) { value = root?.props; continue; }
+    value = value?.[part];
+  }
+  return value;
+}
+
+function setPathValue(root: any, path: string, value: any): void {
+  const parts = String(path || "").split(".").filter(Boolean);
+  let target = root;
+  for (const part of parts.slice(0, -1)) {
+    if (part === "self") continue;
+    // Descend into a named template child, or into a component by its type.
+    if (part === "sprite" || part === "text" || part === "rigidbody" || part === "collision" || part === "script") {
+      target = target?.components?.find((c: any) => c.type === part);
+    } else if (target?.children && !target?.[part]) {
+      target = target.children.find((child: any) => child.name === part || child.id === part);
+    } else {
+      target = target?.[part];
+    }
+    if (!target) return;
+  }
+  const last = parts[parts.length - 1];
+  if (last && target) target[last] = value;
+}
+
+function gridRepeatChildren(grid: RenderObject): RenderObject[] | null {
+  const repeat = (grid as any).grid?.repeat;
+  if (!repeat?.templateObjectId || !Array.isArray(repeat.bindings)) return null;
+  const template = (grid.children || []).find((child) => child.id === repeat.templateObjectId);
+  if (!template) return null;
+  const data = getPathValue(grid, repeat.sourcePath);
+  if (!Array.isArray(data)) return [];
+  const usedIds = new Set<string>();
+  return data.map((item: any, index: number) => {
+    const rawIdentity = repeat.keyField && item?.[repeat.keyField] != null ? String(item[repeat.keyField]) : String(index);
+    const baseIdentity = rawIdentity.replace(/[^a-zA-Z0-9_-]/g, "_") || String(index);
+    let identity = baseIdentity;
+    if (usedIds.has(identity)) identity = `${identity}_${index}`;
+    usedIds.add(identity);
+    const clone = JSON.parse(JSON.stringify(template)) as RenderObject;
+    const rewriteIds = (node: any, suffix: string, parentId: string) => {
+      const oldId = node.id;
+      node.id = `${oldId || template.id}__repeat_${suffix}`;
+      node.parentId = parentId;
+      for (const component of node.components || []) {
+        if (component.id) component.id = `${component.id}__repeat_${suffix}`;
+      }
+      for (const child of node.children || []) rewriteIds(child, suffix, node.id);
+    };
+    rewriteIds(clone, identity, grid.id);
+    clone.name = `${template.name} ${index + 1}`;
+    for (const binding of repeat.bindings) {
+      if (!binding?.targetPath || !binding?.sourcePath) continue;
+      setPathValue(clone, binding.targetPath, getPathValue(item, binding.sourcePath));
+    }
+    return clone;
+  });
+}
+
 export function flattenWithWorldTransform(
   objects: RenderObject[],
   getPosition?: (
@@ -287,8 +351,12 @@ export function flattenWithWorldTransform(
       const gridCfg = (obj as any).type === "grid" && (obj as any).grid
         ? (obj as any).grid
         : null;
+      const repeated = gridCfg?.repeat ? gridRepeatChildren(obj) : null;
+      const layoutChildren = repeated ?? obj.children;
+      const templateId = repeated ? gridCfg.repeat.templateObjectId : null;
       let childIndex = 0;
-      for (const child of obj.children) {
+      for (const child of layoutChildren) {
+        if (templateId && child.id === templateId) continue;
         // Base world origin for this child's local coordinates.
         let cx = wx;
         let cy = wy;

@@ -48,6 +48,34 @@ describe("scroll offset in flattenWithWorldTransform", () => {
     expect(b.worldX - a.worldX).toBe(64 + 8); // cellW + gapX
     expect(d.worldY - a.worldY).toBe(64 + 8); // cellH + gapY
   });
+
+  it("Grid repeat clones a template from data and applies generic property bindings", () => {
+    const template = obj("template", 0, 0, 40, 30, { props: { title: "default" } });
+    const grid = obj("repeat-grid", 0, 0, 200, 100, {
+      type: "grid",
+      props: {},
+      grid: {
+        columns: 2, cellW: 40, cellH: 30, gapX: 5, gapY: 6,
+        repeat: {
+          sourcePath: "self.grid.repeat.data",
+          templateObjectId: "template",
+          keyField: "id",
+          data: [{ id: "one", title: "Alpha" }, { id: "two", title: "Beta" }, { id: "three", title: "Gamma" }],
+          bindings: [{ targetPath: "self.props.title", sourcePath: "title" }],
+        },
+      },
+      children: [template],
+    });
+    const flat = flattenWithWorldTransform([grid]);
+    const copies = flat.filter((f) => f.obj.id.startsWith("template__repeat_"));
+    expect(copies).toHaveLength(3);
+    expect(copies.map((f) => f.obj.props.title)).toEqual(["Alpha", "Beta", "Gamma"]);
+    expect(copies.map((f) => f.obj.id)).toEqual(["template__repeat_one", "template__repeat_two", "template__repeat_three"]);
+    expect(flat.some((f) => f.obj.id === "template")).toBe(false);
+    expect(copies[1].worldX - copies[0].worldX).toBe(45);
+    expect(copies[2].worldY - copies[0].worldY).toBe(36);
+  });
+
 });
 
 describe("scroll Python API", () => {

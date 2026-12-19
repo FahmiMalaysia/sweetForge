@@ -19,6 +19,8 @@ import type {
   TextComponent,
   ScriptComponent,
   RenderObject,
+  UIControlKind,
+  UIControlConfig,
 } from "./types";
 
 /** New scripts intentionally start empty in both Code and Visual editors. */
@@ -242,6 +244,81 @@ export function createTextObject(
         opacity: 1,
       },
     ],
+  };
+}
+
+/**
+ * Create a single raw UI primitive. Unlike the existing ready-made widgets,
+ * this is one ordinary hierarchy object with an editable UIControlConfig; it
+ * intentionally does not synthesize decorative child objects.
+ */
+export function createUIControlObject(
+  kind: UIControlKind,
+  index: number,
+  existingIds?: string[],
+  existingNames?: string[],
+): RenderObject {
+  const labels: Record<UIControlKind, string> = {
+    toggle: "Toggle",
+    text_input: "Text Input",
+    dropdown: "Dropdown",
+    tab: "Tab",
+    tooltip: "Tooltip",
+  };
+  const label = labels[kind];
+  const config: UIControlConfig = {
+    kind,
+    label,
+    value: kind === "toggle" ? false : kind === "dropdown" || kind === "tab" ? "option_1" : "",
+    placeholder: kind === "text_input" ? "Enter text…" : "",
+    placeholderColor: "#999999",
+    menuBackgroundColor: "#202020",
+    menuTextColor: "#f2f2f2",
+    options: kind === "dropdown" || kind === "tab"
+      ? [{ label: "Option 1", value: "option_1" }, { label: "Option 2", value: "option_2" }]
+      : [],
+    backgroundColor: "#252525",
+    textColor: "#f2f2f2",
+    borderColor: "#666666",
+    borderWidth: 1,
+    cornerRadius: 4,
+    padding: 8,
+    fontFamily: "Arial",
+    fontSize: 14,
+    fontWeight: "400",
+    textAlign: "center",
+    contentGap: 8,
+    toggleWidth: 34,
+    toggleHeight: 20,
+    toggleKnobSize: 16,
+    toggleRadius: 99,
+    toggleInset: 2,
+    knobColor: "#f2f2f2",
+    tabIndicatorSize: 2,
+    opacity: 1,
+    hoverColor: "#333333",
+    activeColor: "#4a90e2",
+    disabledColor: "#777777",
+    accentColor: "#4a90e2",
+  };
+  return {
+    id: generateId(existingIds),
+    name: existingNames ? createUniqueName(label, existingNames) : `${label} ${index + 1}`,
+    type: "ui-control",
+    transform: {
+      x: 0,
+      y: 0,
+      sX: kind === "text_input" || kind === "dropdown" ? 220 : 140,
+      sY: kind === "tooltip" ? 56 : 40,
+      rot: 0,
+      anchor: "free",
+      ui: true,
+    },
+    color: config.backgroundColor,
+    components: [],
+    children: [],
+    visible: true,
+    uiControl: config,
   };
 }
 

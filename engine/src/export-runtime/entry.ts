@@ -1942,6 +1942,64 @@ export class StandaloneGame {
         tilemapSeen.add(object.id);
       }
 
+      // Raw UI primitive controls share the authored config used by the editor.
+      const ui = object.uiControl;
+      if (ui) {
+        const control = document.createElement("div");
+        control.style.position = "absolute";
+        control.style.inset = "0";
+        control.style.boxSizing = "border-box";
+        control.style.display = "flex";
+        control.style.alignItems = "center";
+        control.style.justifyContent = "center";
+        control.style.gap = `${Math.max(0, Number(ui.contentGap ?? 8))}px`;
+        control.style.padding = `${Math.max(0, Number(ui.padding) || 0)}px`;
+        control.style.background = ui.backgroundColor || "#292929";
+        control.style.color = ui.textColor || "#ffffff";
+        control.style.border = `${Math.max(0, Number(ui.borderWidth) || 0)}px solid ${ui.borderColor || "#555555"}`;
+        control.style.borderRadius = `${Math.max(0, Number(ui.cornerRadius) || 0)}px`;
+        control.style.opacity = String(Math.max(0, Math.min(1, Number(ui.opacity ?? 1))));
+        control.style.font = `${Math.max(1, Number(ui.fontSize) || 14)}px ${ui.fontFamily || "sans-serif"}`;
+        control.style.fontWeight = String(ui.fontWeight || "400");
+        control.style.textAlign = ui.textAlign || "center";
+        control.style.overflow = "visible";
+        const stopUIEvent = (event: Event) => event.stopPropagation();
+        ["pointerdown", "pointerup", "click", "keydown", "keyup"].forEach((name) => control.addEventListener(name, stopUIEvent));
+        const opts = Array.isArray(ui.options) ? ui.options : [];
+        if (ui.kind === "text_input") {
+          const input = document.createElement("input"); input.type = "text"; input.value = String(ui.value ?? ""); input.placeholder = String(ui.placeholder || "");
+          input.disabled = !!ui.disabled; input.setAttribute("aria-label", ui.label || "Text input");
+          input.style.cssText = `width:100%;height:100%;box-sizing:border-box;background:transparent;border:0;outline:0;color:${ui.textColor || "#fff"};font:inherit`;
+          (input.style as any).setProperty("--placeholder-color", ui.placeholderColor || ui.textColor || "#999");
+          input.className = "sweetforge-ui-input"; input.addEventListener("input", () => { ui.value = input.value; }); control.appendChild(input);
+        } else if (ui.kind === "dropdown") {
+          const select = document.createElement("select"); select.disabled = !!ui.disabled; select.setAttribute("aria-label", ui.label || "Dropdown");
+          select.style.cssText = `width:100%;height:100%;box-sizing:border-box;background:${ui.menuBackgroundColor || ui.backgroundColor || "#292929"};color:${ui.menuTextColor || ui.textColor || "#fff"};border:0;font:inherit`;
+          for (const option of opts) { const opt = document.createElement("option"); opt.value = String(option.value); opt.textContent = String(option.label); opt.style.background = ui.menuBackgroundColor || "#292929"; opt.style.color = ui.menuTextColor || "#fff"; select.appendChild(opt); }
+          select.value = String(ui.value ?? opts[0]?.value ?? ""); select.addEventListener("change", () => { ui.value = select.value; }); control.appendChild(select);
+        } else if (ui.kind === "toggle") {
+          const button = document.createElement("button"); button.type = "button"; button.disabled = !!ui.disabled; button.setAttribute("role", "switch");
+          let checked = !!ui.value; const paint = () => { button.textContent = `${ui.label || "Toggle"}  ${checked ? "ON" : "OFF"}`; button.style.background = checked ? (ui.activeColor || ui.accentColor || "#4a90e2") : (ui.backgroundColor || "#292929"); };
+          button.style.cssText = `width:${Number(ui.toggleWidth) || 34}px;height:${Number(ui.toggleHeight) || 20}px;padding:${Number(ui.toggleInset) || 0}px;border:0;border-radius:${Number(ui.toggleRadius) || 99}px;color:${ui.textColor || "#fff"};font:inherit;cursor:pointer`;
+          button.addEventListener("click", () => { checked = !checked; ui.value = checked; button.setAttribute("aria-checked", String(checked)); paint(); }); button.setAttribute("aria-checked", String(checked)); paint(); control.appendChild(button);
+        } else if (ui.kind === "tab") {
+          let current = String(ui.value ?? opts[0]?.value ?? "");
+          const tabButtons: Array<{ button: HTMLButtonElement; value: string }> = [];
+          const paintTabs = () => { for (const entry of tabButtons) { const active = entry.value === current;
+            entry.button.setAttribute("aria-selected", String(active));
+            entry.button.style.borderBottom = `${Number(ui.tabIndicatorSize) || 2}px solid ${active ? ui.accentColor || "#4a90e2" : "transparent"}`;
+            entry.button.style.background = active ? ui.activeColor || ui.backgroundColor || "#292929" : "transparent";
+          } };
+          for (const option of opts) { const button = document.createElement("button"); button.type = "button"; button.textContent = String(option.label); button.disabled = !!ui.disabled;
+            button.setAttribute("role", "tab"); button.style.cssText = `flex:1;height:100%;padding:0 ${Number(ui.padding) || 0}px;border:0;color:${ui.textColor || "#fff"};font:inherit;cursor:pointer`;
+            tabButtons.push({ button, value: String(option.value) }); button.addEventListener("click", () => { current = String(option.value); ui.value = current; paintTabs(); }); control.appendChild(button); }
+          paintTabs();
+        } else if (ui.kind === "tooltip") {
+          const tip = document.createElement("span"); tip.textContent = String(ui.placeholder || ui.label || "?"); tip.title = String(ui.placeholder || ui.label || ""); tip.style.cursor = "help"; control.appendChild(tip);
+        }
+        wrap.appendChild(control);
+      }
+
       // Sprite layer (separate from text so opacity dims only the sprite).
       if (sprite?.assetUrl) {
         const spriteLayer = document.createElement("div");

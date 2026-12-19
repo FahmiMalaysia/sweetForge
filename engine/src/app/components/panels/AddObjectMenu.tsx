@@ -13,9 +13,10 @@
  *   (Font dah pindah ke panel Resources.)
  */
 import { useMemo, useState, useEffect } from "react";
-import { Plus, Search, Grid3x3 } from "lucide-react";
+import { Plus, Search, Grid3x3, ToggleLeft, Type, List, PanelsTopLeft, MessageSquare } from "lucide-react";
 import { ScriptIcon, NodeIcon, ClipIcon, BarIcon, HpBarIcon, CubeIcon, SpriteIcon, LocalStorageIcon, GridIcon, ParallaxIcon, SceneIcon, JoystickIcon, BlocksIcon, FontIcon } from "@/app/components/Icons";
 import { useModalClose } from "./useModalClose";
+import type { UIControlKind } from "@/lib/types";
 
 export type AddDestination = "root" | "child";
 
@@ -25,6 +26,7 @@ type Props = {
   onAddCube: () => void;
   onAddSprite: () => void;
   onAddText?: () => void;
+  onAddUIControl?: (kind: UIControlKind) => void;
   onAddScript: () => void;
   /** SCRIPT BLOCKS: skrip yang dibuka dalam editor blok gaya Scratch. */
   onAddScriptBlocks?: () => void;
@@ -56,7 +58,7 @@ type Item = {
   id: string;
   label: string;
   description: string;
-  category: "Visual" | "Logic" | "Layout";
+  category: "Visual" | "UI" | "Logic" | "Layout";
   icon: React.ReactNode;
   accent: string;
   action: () => void;
@@ -71,6 +73,7 @@ export function AddObjectMenu({
   onAddCube,
   onAddSprite,
   onAddText,
+  onAddUIControl,
   onAddScript,
   onAddScriptBlocks,
   onAddNode,
@@ -132,6 +135,17 @@ export function AddObjectMenu({
         action: onAddText ?? (() => {}),
         disabled: !onAddText,
       },
+      ...([
+        ["toggle", "Toggle", "Switch value on/off", ToggleLeft],
+        ["text_input", "Text Input", "Editable text field", Type],
+        ["dropdown", "Dropdown", "Choose from authored options", List],
+        ["tab", "Tab", "Select a tab page", PanelsTopLeft],
+        ["tooltip", "Tooltip", "Show help text on hover", MessageSquare],
+      ] as const).map(([kind, label, description, Icon]) => ({
+        id: `ui-${kind}`, label, description, category: "UI" as const,
+        icon: <Icon size={14} style={{ color: "#aaa" }} />, accent: "#aaa",
+        action: () => onAddUIControl?.(kind), disabled: !onAddUIControl,
+      })),
       {
         id: "script",
         label: "Script",
@@ -227,7 +241,7 @@ export function AddObjectMenu({
       },
     ];
     return list;
-  }, [onAddTilemap, onAddCube, onAddSprite, onAddText, onAddScript, onAddScriptBlocks, onAddNode, onAddLocalStorage, onAddClip, onAddScroll, onAddGrid, onAddParallax, onAddSceneInstance, sceneInstanceScenes, localStorageExists]);
+  }, [onAddTilemap, onAddCube, onAddSprite, onAddText, onAddUIControl, onAddScript, onAddScriptBlocks, onAddNode, onAddLocalStorage, onAddClip, onAddScroll, onAddGrid, onAddParallax, onAddSceneInstance, sceneInstanceScenes, localStorageExists]);
 
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
@@ -249,7 +263,7 @@ export function AddObjectMenu({
   };
 
   // Group filtered items by category, preserving category order.
-  const categoryOrder = ["Visual", "Logic", "Layout"] as const;
+  const categoryOrder = ["Visual", "UI", "Logic", "Layout"] as const;
   const groups = categoryOrder
     .map((category) => ({
       category,
@@ -488,6 +502,7 @@ export function AddObjectButton({
   onAddCube,
   onAddSprite,
   onAddText,
+  onAddUIControl,
   onAddScript,
   onAddScriptBlocks,
   onAddNode,
@@ -523,6 +538,7 @@ export function AddObjectButton({
         onAddCube={onAddCube}
         onAddSprite={onAddSprite}
         onAddText={onAddText}
+        onAddUIControl={onAddUIControl}
         onAddScript={onAddScript}
         onAddScriptBlocks={onAddScriptBlocks}
         onAddNode={onAddNode}
