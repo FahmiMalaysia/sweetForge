@@ -8,9 +8,9 @@
  * Never cached: /api/*, /storage/* (quota-bearing requests) and the play cache
  * entries, which the page manages itself.
  */
-// v2: bump untuk membersihkan cache HTML lama (sf-shell-v1) antara deploy —
-// tanpa ini pengguna boleh terperinci pada UI lama selepas deployment baharu.
-const SHELL_CACHE = 'sf-shell-v2';
+// v3: bump untuk memastikan refresh tab sedia ada terus tarik HTML terkini
+// dari server (cache: 'no-store') sambil mengekalkan PKG_CACHE & data user.
+const SHELL_CACHE = 'sf-shell-v3';
 const PKG_CACHE = 'sf-play-packages-v1'; // owned by app/play/page.tsx
 const SHELL_URLS = ['/', '/play', '/game-hub/index.html'];
 
@@ -72,7 +72,7 @@ async function networkFirst(url) {
   const key = url.origin + url.pathname;
   const cache = await caches.open(SHELL_CACHE);
   try {
-    const res = await fetch(url.href);
+    const res = await fetch(url.href, { cache: 'no-store' });
     if (res.ok) cache.put(key, res.clone());
     return res;
   } catch {

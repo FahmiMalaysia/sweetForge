@@ -6838,13 +6838,19 @@ const selectedObj = objects.find((o)=>o.id === selectedId) || null;
                     {/* Raw UI primitive — every visible style token is authored here. */}
                     {editTarget.type === "ui-control" && editTarget.uiControl && (() => {
                       const c = editTarget.uiControl!;
-                      const patch = (next: any) => updateSelectedObject({ uiControl: { ...c, ...next } } as any);
-                      const selectCls = "w-20 min-w-0 max-w-[58%] shrink-0 bg-[#161616] border border-[#444] rounded px-1.5 py-1 text-[10px] text-white";
-                      const rowCls = "min-w-0 w-full flex items-center justify-between gap-2 text-[9px] text-[#aaa]";
+                      const patch = (next: any) =>
+                        updateSelectedObject((obj: any) => ({
+                          ...obj,
+                          uiControl: { ...(obj.uiControl || c), ...next },
+                        }));
+                      const fullSelectCls = "min-w-0 flex-1 bg-[#161616] border border-[#444] rounded px-1.5 py-1 text-[10px] text-white outline-none";
+                      const fullRowCls = "min-w-0 w-full flex items-center gap-2 text-[9px] text-[#aaa]";
+                      const labelCls = "w-14 shrink-0 truncate";
+                      const colorRowCls = "min-w-0 w-full flex items-center justify-between gap-2 text-[9px] text-[#aaa]";
                       // Number fields — tap = NumberScrubPopup (drag nombor ←→ + keyboard input),
                       // bukan terus buka keyboard device. Lihat DraggableNumber.
                       const field = (label: string, key: string, value: any, type = "text") => type === "color" ? (
-                        <label key={key} title={label} className={rowCls}>
+                        <label key={key} title={label} className={colorRowCls}>
                           <span className="min-w-0 truncate">{label}</span>
                           <ColorPickerButton color={typeof value === "string" && value ? value : "#ffffff"}
                             onChange={(color) => patch({ [key]: color })} className="shrink-0"
@@ -6870,41 +6876,69 @@ const selectedObj = objects.find((o)=>o.id === selectedId) || null;
                           </div>
                         );
                       })() : (
-                        <label key={key} title={label} className={rowCls}>
-                          <span className="min-w-0 flex-1 truncate">{label}</span>
+                        <label key={key} title={label} className={fullRowCls}>
+                          <span className={labelCls}>{label}</span>
                           <input type={type} value={value ?? ""} onChange={(e) => {
                             patch({ [key]: e.currentTarget.value });
-                          }} className={selectCls} />
+                          }} className={fullSelectCls} />
                         </label>
                       );
                       const fontWeightStr = String(c.fontWeight || "400");
                       const textAlignStr = String(c.textAlign || "center");
+                      const options = c.options || [];
+                      const currentValStr = String(c.value ?? "");
+                      const sceneObjects: { id: string; name: string }[] = [];
+                      const collectObjects = (list: any[]) => {
+                        for (const o of list || []) {
+                          if (!o || o.id === editTarget.id) continue;
+                          sceneObjects.push({ id: o.id, name: o.name || o.id });
+                          if (Array.isArray(o.children) && o.children.length > 0) collectObjects(o.children);
+                        }
+                      };
+                      collectObjects(objects);
+                      const targetIdStr = c.targetObjectId || "";
+                      const hasTargetInList = !targetIdStr || sceneObjects.some((o) => o.id === targetIdStr);
                       return <section className="min-w-0 max-w-full space-y-1.5 mb-2 p-2 bg-[#202020] border border-[#333] rounded" data-ui-control-properties>
                         <div className="text-[9px] font-bold uppercase tracking-wider text-[#c4a875]">Raw UI · {c.kind.replace("_", " ")}</div>
                         {field("Label", "label", c.label)}
-                        {(c.kind === "text_input" || c.kind === "tooltip") && field(c.kind === "tooltip" ? "Tooltip text" : "Placeholder", "placeholder", c.placeholder)}
+                        {(c.kind === "text_input" || c.kind === "tooltip" || c.kind === "dropdown") && field(c.kind === "tooltip" ? "Tooltip" : "Placeholder", "placeholder", c.placeholder)}
                         {c.kind === "toggle" && <label className="flex items-center gap-2 text-[9px] text-[#aaa]"><input type="checkbox" checked={Boolean(c.value)} onChange={(e) => patch({ value: e.target.checked })} /> Initial ON</label>}
-                        {(c.kind === "text_input" || c.kind === "dropdown" || c.kind === "tab") && field("Initial value", "value", c.value)}
+                        {c.kind === "text_input" && field("Initial", "value", c.value)}
+                        {(c.kind === "dropdown" || c.kind === "tab") && (
+                          <label className={fullRowCls} title="Initial selected option">
+                            <span className={labelCls}>Initial</span>
+                            <select value={currentValStr} onChange={(e) => patch({ value: e.target.value })} className={fullSelectCls}>
+                              {c.kind === "dropdown" && <option value="">(none)</option>}
+                              {currentValStr && !options.some((o) => o.value === currentValStr) && (
+                                <option value={currentValStr}>{currentValStr} (custom)</option>
+                              )}
+                              {options.map((o) => (
+                                <option key={o.value} value={o.value}>{o.label}</option>
+                              ))}
+                            </select>
+                          </label>
+                        )}
                         {(c.kind === "dropdown" || c.kind === "tab") && <label className="block min-w-0 text-[9px] text-[#aaa]">Options (one per line: label | value)
-                          <DraftTextarea ariaLabel="UI control options" value={(c.options || []).map((x) => `${x.label} | ${x.value}`).join("\n")}
+                          <DraftTextarea ariaLabel="UI control options" value={options.map((x) => `${x.label} | ${x.value}`).join("\n")}
                             onChange={(draft) => patch({ options: draft.split("\n").filter(Boolean).map((line) => { const i = line.indexOf("|"); const label = (i < 0 ? line : line.slice(0, i)).trim(); const value = (i < 0 ? line : line.slice(i + 1)).trim(); return { label, value }; }) })}
                             className="mt-1 block w-full min-w-0 h-20 resize-y bg-[#161616] border border-[#444] rounded p-1.5 font-mono text-[9px] text-white" />
                         </label>}
-                        {c.kind === "tooltip" && field("Target object ID", "targetObjectId", c.targetObjectId || "")}
-                        <div className="grid grid-cols-2 gap-1.5">
-                          {field("Background", "backgroundColor", c.backgroundColor, "color")}
-                          {field("Text", "textColor", c.textColor, "color")}
-                          {field("Placeholder", "placeholderColor", c.placeholderColor || "#999999", "color")}
-                          {field("Menu background", "menuBackgroundColor", c.menuBackgroundColor || c.backgroundColor, "color")}
-                          {field("Menu text", "menuTextColor", c.menuTextColor || c.textColor, "color")}
-                          {field("Border", "borderColor", c.borderColor, "color")}
-                          {field("Hover", "hoverColor", c.hoverColor, "color")}
-                          {field("Active", "activeColor", c.activeColor, "color")}
-                          {field("Disabled", "disabledColor", c.disabledColor, "color")}
-                          {field("Accent", "accentColor", c.accentColor, "color")}
-                          {/* Font — dropdown: engine fonts + installed (imported) fonts. */}
-                          <div className={rowCls} title="Font family">
-                            <span className="min-w-0 truncate">Font</span>
+                        {c.kind === "tooltip" && (
+                          <label className={fullRowCls} title="Target object">
+                            <span className={labelCls}>Target</span>
+                            <select value={targetIdStr} onChange={(e) => patch({ targetObjectId: e.target.value })} className={fullSelectCls}>
+                              <option value="">(self)</option>
+                              {!hasTargetInList && <option value={targetIdStr}>{targetIdStr} (custom)</option>}
+                              {sceneObjects.map((o) => (
+                                <option key={o.id} value={o.id}>{o.name}</option>
+                              ))}
+                            </select>
+                          </label>
+                        )}
+                        <div className="pt-1 border-t border-[#333] space-y-1.5">
+                          {/* Font — full-width dropdown: engine fonts + installed fonts. */}
+                          <div className={fullRowCls} title="Font family">
+                            <span className={labelCls}>Font</span>
                             <FontFamilyField
                               value={c.fontFamily || "sans-serif"}
                               fonts={fonts}
@@ -6912,11 +6946,10 @@ const selectedObj = objects.find((o)=>o.id === selectedId) || null;
                               onImport={() => setShowFontSelector(true)}
                             />
                           </div>
-                          {field("Font size", "fontSize", c.fontSize, "number")}
-                          {/* Font weight — dropdown, bukan taip nama. */}
-                          <div className={rowCls} title="Font weight">
-                            <span className="min-w-0 truncate">Weight</span>
-                            <select value={fontWeightStr} onChange={(e) => patch({ fontWeight: e.target.value })} className={selectCls}>
+                          {/* Font weight — full-width dropdown. */}
+                          <div className={fullRowCls} title="Font weight">
+                            <span className={labelCls}>Weight</span>
+                            <select value={fontWeightStr} onChange={(e) => patch({ fontWeight: e.target.value })} className={fullSelectCls}>
                               {!["100", "300", "400", "500", "600", "700", "800", "900"].includes(fontWeightStr) && <option value={fontWeightStr}>{fontWeightStr}</option>}
                               <option value="100">Thin 100</option>
                               <option value="300">Light 300</option>
@@ -6928,28 +6961,43 @@ const selectedObj = objects.find((o)=>o.id === selectedId) || null;
                               <option value="900">Black 900</option>
                             </select>
                           </div>
-                          {/* Text align — dropdown. */}
-                          <div className={rowCls} title="Text align">
-                            <span className="min-w-0 truncate">Align</span>
-                            <select value={textAlignStr} onChange={(e) => patch({ textAlign: e.target.value })} className={selectCls}>
+                          {/* Text align — full-width dropdown. */}
+                          <div className={fullRowCls} title="Text align">
+                            <span className={labelCls}>Align</span>
+                            <select value={textAlignStr} onChange={(e) => patch({ textAlign: e.target.value })} className={fullSelectCls}>
                               {!["left", "center", "right"].includes(textAlignStr) && <option value={textAlignStr}>{textAlignStr}</option>}
                               <option value="left">Left</option>
                               <option value="center">Center</option>
                               <option value="right">Right</option>
                             </select>
                           </div>
-                          {field("Content gap", "contentGap", c.contentGap ?? 8, "number")}
-                          {field("Toggle W", "toggleWidth", c.toggleWidth ?? 34, "number")}
-                          {field("Toggle H", "toggleHeight", c.toggleHeight ?? 20, "number")}
-                          {field("Knob size", "toggleKnobSize", c.toggleKnobSize ?? 16, "number")}
-                          {field("Toggle radius", "toggleRadius", c.toggleRadius ?? 99, "number")}
-                          {field("Toggle inset", "toggleInset", c.toggleInset ?? 2, "number")}
-                          {field("Knob color", "knobColor", c.knobColor || c.textColor, "color")}
-                          {field("Tab indicator", "tabIndicatorSize", c.tabIndicatorSize ?? 2, "number")}
+                        </div>
+                        <div className="pt-1 border-t border-[#333] grid grid-cols-2 gap-1.5">
+                          {field("Background", "backgroundColor", c.backgroundColor, "color")}
+                          {field("Text", "textColor", c.textColor, "color")}
+                          {(c.kind === "text_input" || c.kind === "dropdown") && field("Placeholder", "placeholderColor", c.placeholderColor || "#999999", "color")}
+                          {c.kind === "dropdown" && field("Menu bg", "menuBackgroundColor", c.menuBackgroundColor || c.backgroundColor, "color")}
+                          {c.kind === "dropdown" && field("Menu text", "menuTextColor", c.menuTextColor || c.textColor, "color")}
+                          {field("Border", "borderColor", c.borderColor, "color")}
+                          {field("Hover", "hoverColor", c.hoverColor, "color")}
+                          {(c.kind === "dropdown" || c.kind === "tab") && field("Active", "activeColor", c.activeColor, "color")}
+                          {c.kind === "toggle" && field("Off track", "disabledColor", c.disabledColor, "color")}
+                          {(c.kind === "toggle" || c.kind === "tab") && field("Accent", "accentColor", c.accentColor, "color")}
+                          {c.kind === "toggle" && field("Knob", "knobColor", c.knobColor || c.textColor, "color")}
+                        </div>
+                        <div className="pt-1 border-t border-[#333] grid grid-cols-2 gap-1.5">
+                          {field("Font size", "fontSize", c.fontSize, "number")}
+                          {field("Gap", "contentGap", c.contentGap ?? 8, "number")}
                           {field("Padding", "padding", c.padding, "number")}
-                          {field("Border width", "borderWidth", c.borderWidth, "number")}
+                          {field("Border W", "borderWidth", c.borderWidth, "number")}
                           {field("Radius", "cornerRadius", c.cornerRadius, "number")}
                           {field("Opacity", "opacity", c.opacity, "number")}
+                          {c.kind === "toggle" && field("Toggle W", "toggleWidth", c.toggleWidth ?? 34, "number")}
+                          {c.kind === "toggle" && field("Toggle H", "toggleHeight", c.toggleHeight ?? 20, "number")}
+                          {c.kind === "toggle" && field("Knob size", "toggleKnobSize", c.toggleKnobSize ?? 16, "number")}
+                          {c.kind === "toggle" && field("Toggle rad", "toggleRadius", c.toggleRadius ?? 99, "number")}
+                          {c.kind === "toggle" && field("Inset", "toggleInset", c.toggleInset ?? 2, "number")}
+                          {c.kind === "tab" && field("Indicator", "tabIndicatorSize", c.tabIndicatorSize ?? 2, "number")}
                         </div>
                         <label className="flex items-center gap-2 text-[9px] text-[#aaa]"><input type="checkbox" checked={!!c.disabled} onChange={(e) => patch({ disabled: e.target.checked })} /> Disabled</label>
                       </section>;
@@ -8069,7 +8117,7 @@ const selectedObj = objects.find((o)=>o.id === selectedId) || null;
                                         />
                                       </div>
                                       <div className="flex items-center space-x-2">
-                                        <span className="text-[10px] text-[#888] flex-1">Font</span>
+                                        <span className="text-[10px] text-[#888] w-10 shrink-0">Font</span>
                                         <FontFamilyField
                                           value={(comp as TextComponent).fontFamily || "sans-serif"}
                                           fonts={fonts}
@@ -8600,13 +8648,16 @@ const selectedObj = objects.find((o)=>o.id === selectedId) || null;
         onAddFonts={(newFonts) => setFonts([...fonts, ...newFonts])}
         onDeleteFont={(id) => setFonts(fonts.filter(f => f.id !== id))}
         onSelect={(family) => {
-          // Set font pada selected text component
-          if (selectedId) {
+          // Apply chosen font to selected text components AND raw UI controls.
+          if (selectedId || selectedChildId) {
             updateSelectedObject((obj: any) => ({
               ...obj,
-              components: obj.components.map((c: any) =>
-                c.type === "text" ? { ...c, fontFamily: family } : c
-              ),
+              uiControl: obj.uiControl ? { ...obj.uiControl, fontFamily: family } : obj.uiControl,
+              components: Array.isArray(obj.components)
+                ? obj.components.map((c: any) =>
+                    c.type === "text" ? { ...c, fontFamily: family } : c
+                  )
+                : obj.components,
             }));
           }
           setShowFontSelector(false);

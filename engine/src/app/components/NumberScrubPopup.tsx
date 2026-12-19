@@ -14,7 +14,8 @@
  * Popup ini di-portal ke <body> dengan position: fixed:
  *  - tak ter-clip oleh scroll panel / overflow editor ("tak tenggelam dengan
  *    scroll"),
- *  - di-clamp dalam skrin device (auto flip atas/bawah, clamp tepi),
+ *  - di-clamp dalam skrin device & visualViewport (selamat walaupun keyboard
+ *    device dibuka, auto flip atas/bawah, clamp tepi),
  *  - ikut semula posisi field bila skrin di-scroll/resize.
  */
 import React, { useCallback, useEffect, useRef, useState } from "react";
@@ -37,8 +38,73 @@ type Props = {
   emptyToZero?: boolean;
 };
 
-const POPUP_W = 216;
-const POPUP_H = 168; // anggaran tinggi untuk kiraan flip
+const POPUP_W = 224;
+const DEFAULT_POPUP_H = 176; // anggaran tinggi sebelum diukur
+const EDGE_MARGIN = 8;
+
+/** Strip IEEE-754 floating-point noise (e.g. 0.30000000000000004 → 0.3). */
+export function cleanFloat(v: number, decimals: number): number {
+  const factor = Math.pow(10, Math.max(decimals, 4));
+  const rounded = Math.round(v * factor) / factor;
+  return Object.is(rounded, -0) ? 0 : rounded;
+}
+
+/**
+ * Incremental scrub step so slowing down a fast drag never jumps backwards.
+ * Right (deltaX > 0) is always positive; left (deltaX < 0) is always negative.
+ */
+export function stepScrubValue(
+  currentVal: number,
+  deltaX: number,
+  step: number,
+  velocityPxPerMs: number,
+  decimals: number,
+  min?: number,
+  max?: number,
+): number {
+  const speedMult = Math.min(8, Math.max(1, Math.abs(velocityPxPerMs) * 4));
+  let next = currentVal + deltaX * step * speedMult;
+  if (min !== undefined && next < min) next = min;
+  if (max !== undefined && next > max) next = max;
+  return cleanFloat(next, decimals);
+}
+
+/** Clamp a fixed-position popup inside the active visual viewport. */
+export function clampPopupPosition(
+  anchor: { left: number; top: number; width: number; bottom: number },
+  popup: { width: number; height: number },
+  viewport: { left: number; top: number; width: number; height: number },
+  margin = EDGE_MARGIN,
+): { top: number; left: number } {
+  const minTop = viewport.top + margin;
+  const maxTop = Math.max(minTop, viewport.top + viewport.height - popup.height - margin);
+  let top = anchor.bottom + 6;
+  if (top > maxTop) {
+    const above = anchor.top - popup.height - 6;
+    top = above >= minTop ? above : maxTop;
+  }
+  top = Math.max(minTop, Math.min(top, maxTop));
+
+  const minLeft = viewport.left + margin;
+  const maxLeft = Math.max(minLeft, viewport.left + viewport.width - popup.width - margin);
+  let left = anchor.left + anchor.width / 2 - popup.width / 2;
+  left = Math.max(minLeft, Math.min(left, maxLeft));
+
+  return { top, left };
+}
+
+function getViewportRect() {
+  const vv = typeof window !== "undefined" ? window.visualViewport : null;
+  if (vv) {
+    return { left: vv.offsetLeft, top: vv.offsetTop, width: vv.width, height: vv.height };
+  }
+  return {
+    left: 0,
+    top: 0,
+    width: typeof window !== "undefined" ? window.innerWidth : 360,
+    height: typeof window !== "undefined" ? window.innerHeight : 640,
+  };
+}
 
 export default function NumberScrubPopup({
   label,
@@ -55,14 +121,22 @@ export default function NumberScrubPopup({
 }: Props) {
   const popupRef = useRef<HTMLDivElement>(null);
   const [inputVal, setInputVal] = useState<string | null>(null); // null = ikut value luar
-  const [scrubbing, setScrubbing] = useState(false);
+  const inputValRef = useRef<string | null>(null);
+  const [scrubVal, setScrubVal] = useState<number | null>(null);
+  const [scrubDelta, setScrubDelta] = useState<number>(0);
+
+  // Sync ref so closing via ✕ or outside tap never drops a typed value.
+  const setDraft = useCallback((next: string | null) => {
+    inputValRef.current = next;
+    setInputVal(next);
+  }, []);
 
   // Nilai terakhir yang kami hantar ke parent — dibaca dalam event handler /
   // callback sahaja (bukan semasa render).
   const workValRef = useRef(value);
   useEffect(() => {
-    if (!scrubbing) workValRef.current = value;
-  }, [value, scrubbing]);
+    if (scrubVal === null) workValRef.current = value;
+  }, [value, scrubVal]);
 
   // Callback terkini (elak closure basi — popup boleh hidup merentas banyak
   // re-render parent yang tukar object dipilih).
@@ -76,44 +150,82 @@ export default function NumberScrubPopup({
       let out = v;
       if (min !== undefined && out < min) out = min;
       if (max !== undefined && out > max) out = max;
-      return out;
+      return cleanFloat(out, decimals);
     },
-    [min, max],
+    [min, max, decimals],
   );
 
-  /* ---------------- positioning: fixed + clamp dalam skrin ---------------- */
+  /* ---------------- positioning: fixed + clamp visualViewport ---------------- */
   const computePos = useCallback(() => {
     const rect = anchorEl.getBoundingClientRect();
-    const vw = window.innerWidth;
-    const vh = window.innerHeight;
-    let top = rect.bottom + 6;
-    if (top + POPUP_H > vh - 8) top = rect.top - POPUP_H - 6; // flip atas
-    if (top < 8) top = Math.max(8, Math.min(top, vh - POPUP_H - 8));
-    let left = rect.left + rect.width / 2 - POPUP_W / 2;
-    left = Math.max(8, Math.min(left, vw - POPUP_W - 8));
-    return { top, left };
+    const measured = popupRef.current?.getBoundingClientRect();
+    const popupSize = {
+      width: measured && measured.width > 0 ? measured.width : POPUP_W,
+      height: measured && measured.height > 0 ? measured.height : DEFAULT_POPUP_H,
+    };
+    return clampPopupPosition(rect, popupSize, getViewportRect());
   }, [anchorEl]);
 
-  // Posisi awal dikira sekali semasa mount (lazy init), kemudian dikemas
-  // kini melalui callback langganan scroll/resize.
-  const [pos, setPos] = useState(computePos);
+  const [pos, setPos] = useState(() =>
+    clampPopupPosition(
+      anchorEl.getBoundingClientRect(),
+      { width: POPUP_W, height: DEFAULT_POPUP_H },
+      getViewportRect(),
+    ),
+  );
 
   useEffect(() => {
-    // Ikut pergerakan scroll/resize — popup tak "tenggelam" jauh dari field.
-    const onScroll = () => setPos(computePos());
-    window.addEventListener("scroll", onScroll, true);
-    window.addEventListener("resize", onScroll);
+    const update = () => setPos(computePos());
+    const rafId = requestAnimationFrame(update);
+    window.addEventListener("scroll", update, true);
+    window.addEventListener("resize", update);
+    const vv = window.visualViewport;
+    vv?.addEventListener("resize", update);
+    vv?.addEventListener("scroll", update);
+    let ro: ResizeObserver | null = null;
+    if (typeof ResizeObserver !== "undefined" && popupRef.current) {
+      ro = new ResizeObserver(update);
+      ro.observe(popupRef.current);
+    }
     return () => {
-      window.removeEventListener("scroll", onScroll, true);
-      window.removeEventListener("resize", onScroll);
+      cancelAnimationFrame(rafId);
+      window.removeEventListener("scroll", update, true);
+      window.removeEventListener("resize", update);
+      vv?.removeEventListener("resize", update);
+      vv?.removeEventListener("scroll", update);
+      ro?.disconnect();
     };
   }, [computePos]);
 
-  /* ---------------- tutup bila tap luar / Escape ---------------- */
+  /* ---------------- commit helpers ---------------- */
+  const parseAndCommitDraft = useCallback(() => {
+    const draft = inputValRef.current;
+    if (draft === null) return workValRef.current;
+    const raw = draft.trim();
+    const parsed = parseFloat(raw);
+    if (!isNaN(parsed) && isFinite(parsed)) {
+      const next = clampVal(parsed);
+      workValRef.current = next;
+      cbRef.current.onChange(next);
+      setDraft(null);
+      return next;
+    }
+    if (raw === "" && emptyToZero) {
+      const next = clampVal(0);
+      workValRef.current = next;
+      cbRef.current.onChange(next);
+      setDraft(null);
+      return next;
+    }
+    setDraft(null);
+    return workValRef.current;
+  }, [clampVal, emptyToZero, setDraft]);
+
   const commitAndClose = useCallback(() => {
-    cbRef.current.onCommit?.(workValRef.current);
+    const finalVal = parseAndCommitDraft();
+    cbRef.current.onCommit?.(finalVal);
     onClose();
-  }, [onClose]);
+  }, [parseAndCommitDraft, onClose]);
 
   useEffect(() => {
     const onPointerDown = (e: PointerEvent) => {
@@ -137,7 +249,15 @@ export default function NumberScrubPopup({
   }, [commitAndClose, anchorEl]);
 
   /* ---------------- drag scrub atas nombor besar ---------------- */
-  const dragRef = useRef({ active: false, startX: 0, startVal: 0, lastX: 0, lastTime: 0, velocity: 0, pointerId: -1 });
+  const dragRef = useRef({
+    active: false,
+    startVal: 0,
+    currentVal: 0,
+    lastX: 0,
+    lastTime: 0,
+    velocity: 0,
+    pointerId: -1,
+  });
   const rafRef = useRef<number | null>(null);
   const pendingRef = useRef<number | null>(null);
 
@@ -158,36 +278,44 @@ export default function NumberScrubPopup({
   const onScrubDown = (e: React.PointerEvent) => {
     e.preventDefault();
     e.stopPropagation();
+    // Commit any active draft typing before starting a scrub gesture.
+    if (inputValRef.current !== null) parseAndCommitDraft();
     (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
+    const startVal = workValRef.current;
     dragRef.current = {
       active: true,
-      startX: e.clientX,
-      startVal: workValRef.current,
+      startVal,
+      currentVal: startVal,
       lastX: e.clientX,
       lastTime: performance.now(),
       velocity: 0,
       pointerId: e.pointerId,
     };
-    setScrubbing(true);
+    setScrubVal(startVal);
+    setScrubDelta(0);
   };
 
   const onScrubMove = (e: React.PointerEvent) => {
     const d = dragRef.current;
     if (!d.active || e.pointerId !== d.pointerId) return;
+    e.preventDefault();
+    e.stopPropagation();
     const now = performance.now();
     const dt = Math.max(1, now - d.lastTime);
-    const instV = (e.clientX - d.lastX) / dt;
+    const deltaX = e.clientX - d.lastX;
+    if (deltaX === 0) return;
+    const instV = deltaX / dt;
     d.velocity = d.velocity * 0.5 + instV * 0.5;
     d.lastX = e.clientX;
     d.lastTime = now;
-    const dx = e.clientX - d.startX;
-    // Laju drag → perubahan besar (sama feel dengan DraggableNumber).
-    const speedMult = Math.min(8, Math.max(1, Math.abs(d.velocity) * 4));
-    // Kanan = positif (+), kiri = negatif (−).
-    const next = clampVal(d.startVal + dx * step * speedMult);
+    // Incremental update: right = positive (+), left = negative (−), never jumps backwards.
+    const next = stepScrubValue(d.currentVal, deltaX, step, d.velocity, decimals, min, max);
+    d.currentVal = next;
     workValRef.current = next;
     pendingRef.current = next;
-    setInputVal(null);
+    setDraft(null);
+    setScrubVal(next);
+    setScrubDelta(cleanFloat(next - d.startVal, decimals));
     if (rafRef.current === null) {
       rafRef.current = requestAnimationFrame(() => {
         rafRef.current = null;
@@ -204,39 +332,30 @@ export default function NumberScrubPopup({
     try { (e.currentTarget as HTMLElement).releasePointerCapture(e.pointerId); } catch { /* noop */ }
     if (!d.active) return;
     d.active = false;
-    setScrubbing(false);
     flushPending();
+    setScrubVal(null);
+    setScrubDelta(0);
     cbRef.current.onCommit?.(workValRef.current);
   };
 
   /* ---------------- input keyboard (bawah nombor) ---------------- */
-  // Paparan guna `value` (dari parent) supaya sentiasa tepat; semasa drag,
-  // parent dikemas kini sekali setiap frame melalui onChange.
-  const displayStr = inputVal !== null ? inputVal : value.toFixed(decimals);
+  const activeNumber = scrubVal !== null ? scrubVal : value;
+  const formattedNumber = activeNumber.toFixed(decimals);
+  const displayStr = inputVal !== null ? inputVal : formattedNumber;
+  const scrubbing = scrubVal !== null;
 
   const stepBy = (dir: 1 | -1) => {
-    const next = clampVal(workValRef.current + dir * step);
+    const base = inputValRef.current !== null ? parseAndCommitDraft() : workValRef.current;
+    const next = clampVal(base + dir * step);
     workValRef.current = next;
-    setInputVal(null);
+    setDraft(null);
     cbRef.current.onChange(next);
     cbRef.current.onCommit?.(next);
   };
 
   const commitInput = () => {
-    const raw = (inputVal ?? "").trim();
-    const parsed = parseFloat(raw);
-    if (!isNaN(parsed) && isFinite(parsed)) {
-      const next = clampVal(parsed);
-      workValRef.current = next;
-      cbRef.current.onChange(next);
-      cbRef.current.onCommit?.(next);
-    } else if (raw === "" && emptyToZero) {
-      const next = clampVal(0);
-      workValRef.current = next;
-      cbRef.current.onChange(next);
-      cbRef.current.onCommit?.(next);
-    }
-    setInputVal(null);
+    const finalVal = parseAndCommitDraft();
+    cbRef.current.onCommit?.(finalVal);
   };
 
   if (typeof document === "undefined") return null;
@@ -253,13 +372,13 @@ export default function NumberScrubPopup({
     >
       <div className="bg-[#232323] border border-[#4a4a4a] shadow-2xl">
         {/* Header */}
-        <div className="flex items-center justify-between px-2 py-1 border-b border-[#3a3a3a]">
-          <span className="text-[9px] font-bold uppercase tracking-wider text-[#c4a875] truncate">{label}</span>
+        <div className="flex items-center justify-between px-2.5 py-1.5 border-b border-[#3a3a3a]">
+          <span className="text-[10px] font-bold uppercase tracking-wider text-[#c4a875] truncate">{label}</span>
           <button
             type="button"
             onClick={commitAndClose}
             aria-label="Close"
-            className="text-[#888] hover:text-white text-[11px] px-1 leading-none"
+            className="text-[#999] hover:text-white text-xs px-1 leading-none"
           >
             ✕
           </button>
@@ -267,28 +386,36 @@ export default function NumberScrubPopup({
 
         {/* Nombor besar — drag kanan/kiri untuk laras */}
         <div
+          data-number-scrub-area
           onPointerDown={onScrubDown}
           onPointerMove={onScrubMove}
           onPointerUp={onScrubUp}
           onPointerCancel={onScrubUp}
           onContextMenu={(e) => e.preventDefault()}
-          className={`flex flex-col items-center justify-center py-2 touch-none ${scrubbing ? "bg-[#4a90e2]/15" : "bg-[#1c1c1c]"}`}
+          className={`flex flex-col items-center justify-center py-3 px-2 touch-none ${scrubbing ? "bg-[#4a90e2]/20" : "bg-[#1c1c1c]"}`}
           style={{ cursor: "ew-resize" }}
-          title="Seret kiri/kanan untuk laras nilai"
+          title="Seret kiri (−) / kanan (+) untuk laras nilai"
         >
-          <div className={`font-mono font-bold leading-none ${scrubbing ? "text-[#7fc0ff]" : "text-[#e8e8e8]"}`} style={{ fontSize: 30 }}>
-            {displayStr}
+          <div
+            className={`font-mono font-bold tabular-nums leading-none ${scrubbing ? "text-[#7fc0ff]" : "text-[#f0f0f0]"}`}
+            style={{ fontSize: 32 }}
+          >
+            {formattedNumber}
           </div>
-          <div className="text-[8px] text-[#666] mt-1 uppercase tracking-wider">◀ drag ▶</div>
+          <div className="text-[9px] text-[#777] mt-1.5 uppercase tracking-wider">
+            {scrubbing && scrubDelta !== 0
+              ? `${scrubDelta > 0 ? "+" : ""}${scrubDelta.toFixed(decimals)}`
+              : "◀ drag − / + ▶"}
+          </div>
         </div>
 
         {/* Input keyboard + butang step — bawah nombor */}
-        <div className="flex items-center gap-1 p-1.5 border-t border-[#3a3a3a]">
+        <div className="flex items-center gap-1.5 p-2 border-t border-[#3a3a3a]">
           <button
             type="button"
             onClick={() => stepBy(-1)}
             aria-label="Decrease"
-            className="shrink-0 w-8 h-8 bg-[#2e2e2e] border border-[#444] text-[#ccc] text-base leading-none hover:bg-[#3a3a3a] active:bg-[#4a90e2]/40"
+            className="shrink-0 w-9 h-9 bg-[#2e2e2e] border border-[#444] text-[#ddd] text-base leading-none hover:bg-[#3a3a3a] active:bg-[#4a90e2]/40"
           >
             −
           </button>
@@ -297,12 +424,11 @@ export default function NumberScrubPopup({
             inputMode="decimal"
             data-number-scrub-input
             value={displayStr}
-            onChange={(e) => setInputVal(e.target.value)}
+            onChange={(e) => setDraft(e.target.value)}
             onBlur={commitInput}
             onKeyDown={(e) => {
               if (e.key === "Enter") {
                 e.preventDefault();
-                commitInput();
                 commitAndClose();
               } else if (e.key === "ArrowUp") {
                 e.preventDefault();
@@ -312,13 +438,13 @@ export default function NumberScrubPopup({
                 stepBy(-1);
               }
             }}
-            className="min-w-0 flex-1 h-8 bg-[#161616] border border-[#444] px-2 text-[#e0e0e0] text-sm font-mono text-center outline-none focus:border-[#4a90e2]"
+            className="min-w-0 flex-1 h-9 bg-[#161616] border border-[#444] px-2 text-[#e0e0e0] text-sm font-mono tabular-nums text-center outline-none focus:border-[#4a90e2]"
           />
           <button
             type="button"
             onClick={() => stepBy(1)}
             aria-label="Increase"
-            className="shrink-0 w-8 h-8 bg-[#2e2e2e] border border-[#444] text-[#ccc] text-base leading-none hover:bg-[#3a3a3a] active:bg-[#4a90e2]/40"
+            className="shrink-0 w-9 h-9 bg-[#2e2e2e] border border-[#444] text-[#ddd] text-base leading-none hover:bg-[#3a3a3a] active:bg-[#4a90e2]/40"
           >
             +
           </button>
