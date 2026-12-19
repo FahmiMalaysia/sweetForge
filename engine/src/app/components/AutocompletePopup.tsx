@@ -81,38 +81,59 @@ export const AutocompletePopup: React.FC<Props> = ({
   onSelect,
   onDismiss,
 }) => {
+  const popupRef = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (!visible) return;
+    const handleOutsidePointer = (event: PointerEvent) => {
+      if (!popupRef.current?.contains(event.target as Node)) onDismiss();
+    };
+    document.addEventListener("pointerdown", handleOutsidePointer);
+    return () => document.removeEventListener("pointerdown", handleOutsidePointer);
+  }, [visible, onDismiss]);
+
   if (!visible || suggestions.length === 0) return null;
 
-  // Wider popup, more items visible, smaller text — user wants more code syntax shown.
-  const maxShow = 14;
+  // On touch devices keep the list compact so it leaves the code and caret
+  // visible. Desktop retains the wider reference list.
+  const isCompact = typeof window !== "undefined" && (
+    window.innerWidth < 700 || window.matchMedia?.("(pointer: coarse)").matches
+  );
+  const maxShow = isCompact ? 8 : 14;
   const visibleSuggestions = suggestions.slice(0, maxShow);
 
-  // Constrain position so popup doesn't overflow right edge of viewport.
-  const popupWidth = 420;
-  const popupMaxHeight = 360;
-  const left = Math.min(position.left, window.innerWidth - popupWidth - 16);
-  // If popup would overflow bottom, show above cursor instead.
-  const top = position.top + popupMaxHeight > window.innerHeight
-    ? Math.max(8, position.top - popupMaxHeight - 20)
-    : position.top;
+  // Account for the on-screen keyboard: visualViewport shrinks when it opens,
+  // while innerHeight often still reports the full page height on mobile.
+  const viewport = typeof window !== "undefined" ? window.visualViewport : null;
+  const viewportLeft = viewport?.offsetLeft || 0;
+  const viewportTop = viewport?.offsetTop || 0;
+  const viewportWidth = viewport?.width || (typeof window !== "undefined" ? window.innerWidth : 420);
+  const viewportHeight = viewport?.height || (typeof window !== "undefined" ? window.innerHeight : 360);
+  const popupWidth = isCompact ? 320 : 420;
+  const popupMaxHeight = isCompact ? 220 : 360;
+  const width = Math.min(popupWidth, Math.max(200, viewportWidth - 16));
+  const left = Math.max(
+    viewportLeft + 8,
+    Math.min(position.left, viewportLeft + viewportWidth - width - 8),
+  );
+  const belowSpace = Math.max(0, viewportTop + viewportHeight - position.top - 8);
+  const aboveSpace = Math.max(0, position.top - viewportTop - 8);
+  const placeAbove = belowSpace < Math.min(popupMaxHeight, 120) && aboveSpace > belowSpace;
+  const availableSpace = placeAbove ? aboveSpace : belowSpace;
+  const maxHeight = Math.max(72, Math.min(popupMaxHeight, availableSpace));
+  const top = placeAbove ? Math.max(viewportTop + 8, position.top - maxHeight - 6) : position.top;
 
   return (
-    <>
-      {/* Invisible backdrop to catch clicks outside */}
-      <div
-        className="fixed inset-0 z-[200]"
-        onClick={onDismiss}
-      />
-      <div
-        className="fixed z-[201] bg-[#1e1e1e] border border-[#3c3c3c] rounded shadow-2xl overflow-hidden flex flex-col"
-        style={{
-          top,
-          left: left < 8 ? 8 : left,
-          width: `${popupWidth}px`,
-          maxWidth: "calc(100vw - 16px)",
-          maxHeight: `${popupMaxHeight}px`,
-        }}
-      >
+    <div
+      ref={popupRef}
+      className="fixed z-[201] bg-[#1e1e1e] border border-[#3c3c3c] rounded shadow-2xl overflow-hidden flex flex-col"
+      style={{
+        top,
+        left,
+        width: `${width}px`,
+        maxWidth: "calc(100vw - 16px)",
+        maxHeight: `${maxHeight}px`,
+      }}
+    >
         <div className="overflow-y-auto custom-scrollbar flex-1">
           {visibleSuggestions.map((s, i) => (
             <button
@@ -138,7 +159,7 @@ export const AutocompletePopup: React.FC<Props> = ({
                 {s.label}
               </code>
               {s.detail && (
-                <span className="text-[8px] text-[#888] truncate max-w-[220px] leading-4">
+                <span className={`text-[8px] text-[#888] truncate leading-4 ${isCompact ? "max-w-[110px]" : "max-w-[220px]"}`}>
                   {s.detail}
                 </span>
               )}
@@ -150,8 +171,7 @@ export const AutocompletePopup: React.FC<Props> = ({
             +{suggestions.length - maxShow} more — type to filter
           </div>
         )}
-      </div>
-    </>
+    </div>
   );
 };
 

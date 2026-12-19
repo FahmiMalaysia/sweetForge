@@ -145,6 +145,7 @@ interface TopToolbarProps {
   onSaveNow?: () => void;
   addScene: () => void;
   switchScene: (id: string) => void;
+  onDeleteScene: (id: string) => void;
   setScenes: (updater: any) => void;
   addObject: () => void;
   addScriptObject: () => void;
@@ -217,6 +218,7 @@ export function TopToolbar(props: TopToolbarProps) {
     onSaveNow,
     addScene,
     switchScene,
+    onDeleteScene,
     setScenes,
     addObject,
     addScriptObject,
@@ -753,14 +755,7 @@ export function TopToolbar(props: TopToolbarProps) {
                               className="w-full text-left px-3 py-2 text-xs bg-red-600 hover:bg-red-500 text-white flex items-center space-x-2 border-t border-[#444] mt-1 pt-1"
                               onClick={(e) => {
                                 e.stopPropagation();
-                                setScenes((prev: any) =>
-                                  prev.filter((sc: any) => sc.id !== s.id),
-                                );
-                                if (activeSceneId === s.id) {
-                                  switchScene(
-                                    scenes.find((sc) => sc.id !== s.id)!.id,
-                                  );
-                                }
+                                onDeleteScene(s.id);
                                 setSceneMenuId(null);
                                 setConfirmDeleteId(null);
                               }}

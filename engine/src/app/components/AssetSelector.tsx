@@ -195,36 +195,31 @@ export default function AssetSelector({
   };
 
   return (
-    <div className="fixed inset-0 bg-[#1a1a1a] z-[100] flex flex-col select-none">
-      {/* Header */}
-      <div className="flex items-center justify-between px-4 py-3 bg-[#252525] border-b border-[#333] shrink-0">
+    <div className="flat-outline-ui fixed inset-0 bg-[#1a1a1a] z-[100] flex flex-col select-none">
+      {/* Header: keep the key actions beside Close, not in a separate toolbar. */}
+      <div className="flex items-center justify-between gap-3 px-4 py-3 bg-[#252525] shrink-0">
         <span className="text-xs font-bold uppercase tracking-widest text-white">
           Select Asset
         </span>
-        <button onClick={onClose} className="text-[#888] hover:text-white p-1">
-          <X size={18} />
-        </button>
-      </div>
-
-      {/* Action bar */}
-      <div className="flex items-center justify-between px-4 py-2 bg-[#1e1e1e] border-b border-[#333] shrink-0">
-        <p className="text-[10px] text-[#666]">
-          Tap to select • Hold for options
-        </p>
-        <div className="flex gap-2">
+        <div className="flex items-center gap-1.5">
           {onCreate && (
             <button
+              type="button"
               onClick={onCreate}
-              className="px-3 py-1.5 bg-[#4a90e2]/20 hover:bg-[#4a90e2]/40 border border-[#4a90e2]/50 text-[#4a90e2] rounded flex items-center text-[10px] font-bold uppercase"
+              className="px-2.5 py-1.5 bg-[#3a3328] hover:bg-[#49402f] text-[#d0b98d] rounded-md flex items-center gap-1 text-[10px] font-semibold transition-colors"
             >
-              <Plus size={12} className="mr-1" /> Create
+              <Plus size={12} /> Create
             </button>
           )}
           <button
+            type="button"
             onClick={() => fileInputRef.current?.click()}
-            className="px-3 py-1.5 bg-[#4a90e2]/20 hover:bg-[#4a90e2]/40 border border-[#4a90e2]/50 text-[#4a90e2] rounded flex items-center text-[10px] font-bold uppercase"
+            className="px-2.5 py-1.5 bg-[#3a3328] hover:bg-[#49402f] text-[#d0b98d] rounded-md flex items-center gap-1 text-[10px] font-semibold transition-colors"
           >
-            <Upload size={12} className="mr-1" /> Upload
+            <Upload size={12} /> Upload
+          </button>
+          <button onClick={onClose} className="text-[#888] hover:text-white p-1.5 ml-1" aria-label="Close">
+            <X size={18} />
           </button>
         </div>
         <input
@@ -237,8 +232,8 @@ export default function AssetSelector({
         />
       </div>
 
-      {/* Grid — fullscreen */}
-      <div className="flex-1 overflow-y-auto p-3 bg-[#111]">
+      {/* Grid — vertical touch scrolling must work when a gesture starts on an image. */}
+      <div className="flex-1 min-h-0 overflow-y-auto overscroll-y-contain touch-pan-y p-3 bg-[#111]">
         {assets.length === 0 ? (
           <div className="flex flex-col items-center justify-center h-full text-[#666]">
             <ImageIcon size={48} className="mb-3 opacity-20" />
@@ -252,7 +247,7 @@ export default function AssetSelector({
               return (
                 <div
                   key={a.id}
-                  className="relative bg-[#2a2a2a] border border-[#3a3a3a] hover:border-[#4a90e2] rounded-lg overflow-hidden flex flex-col items-center transition-colors"
+                  className="relative bg-[#202020] hover:bg-[#292723] rounded-lg overflow-hidden flex flex-col items-center transition-colors"
                   onContextMenu={(e) => e.preventDefault()} // OFF context menu Chrome
                 >
                   <button
@@ -262,8 +257,8 @@ export default function AssetSelector({
                     onPointerUp={handlePointerUp}
                     onPointerCancel={handlePointerUp}
                     onPointerLeave={handlePointerUp}
-                    className="w-full flex flex-col items-center touch-none focus:outline-none"
-                    style={{ WebkitTouchCallout: "none" } as any}
+                    className="w-full flex flex-col items-center touch-pan-y select-none focus:outline-none"
+                    style={{ WebkitTouchCallout: "none", touchAction: "pan-y" } as any}
                   >
                     <div className="h-24 w-full bg-[#111] flex items-center justify-center relative overflow-hidden">
                       <img
@@ -274,7 +269,7 @@ export default function AssetSelector({
                         style={{ imageRendering: "pixelated" }}
                       />
                       {drawAsset && (
-                        <div className="absolute top-1 left-1 bg-[#4a90e2]/80 text-white text-[7px] px-1 py-0.5 rounded font-bold uppercase">
+                        <div className="absolute top-1 left-1 bg-[#746344]/90 text-[#f2e7cf] text-[7px] px-1 py-0.5 rounded font-bold uppercase">
                           Draw
                         </div>
                       )}

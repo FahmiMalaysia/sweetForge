@@ -103,6 +103,14 @@ textarea, pre, code, .monospace {
   -webkit-user-select: none !important;
 }
 
+/* Flat tool screens requested by the user: remove thin UI outlines without
+   changing spacing/background hierarchy. Scoped to home, asset selection and
+   game settings only; the editor's property controls keep their own styling. */
+.flat-outline-ui :where(*) {
+  border-style: none !important;
+  outline: none !important;
+}
+
 /* Prevent horizontal overflow glitch bila long code lines extend past viewport. */
 html, body {
   overflow-x: hidden;

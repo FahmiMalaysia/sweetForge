@@ -237,7 +237,7 @@ export const es: TranslationDict = {
   "home.import": { en: "Import", es: "Importar" },
   "home.export_package": { en: "Export Game Package", es: "Exportar Paquete de Juego" },
   "home.export_web": { en: "Export Web ZIP", es: "Exportar Web ZIP" },
-  "home.convert_apk": { en: "Convert to APK (web)", es: "Convertir a APK (web)" },
+  "home.convert_apk": { en: "Convert to APK", es: "Convertir a APK" },
   "home.export_info": {
     en: "This information will be used when exporting to APK.",
     es: "Esta información se usará al exportar a APK."

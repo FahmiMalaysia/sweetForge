@@ -420,15 +420,13 @@ export const CodeEditor: React.FC<Props> = ({
     const charWidth = fontSize * 0.6;  // approximate for monospace
     const scrollTop = sc ? sc.scrollTop : 0;
     const scrollLeft = sc ? sc.scrollLeft : 0;
-    // Position below the caret line, offset by char width
-    const top = PAD + (lineNum - 1) * LINE_HEIGHT - scrollTop + LINE_HEIGHT + 4;
-    const left = GUTTER + PAD + (colInLine - 1) * charWidth - scrollLeft;
-    // Clamp to viewport
-    const maxLeft = window.innerWidth - 280;
-    return {
-      top: Math.min(top, window.innerHeight - 250),
-      left: Math.max(8, Math.min(left, maxLeft)),
-    };
+    const editorRect = (sc || ta).getBoundingClientRect();
+    // Use viewport coordinates from the actual editor container. Previously
+    // these were only editor-local coordinates, so the fixed popup jumped to
+    // the page's top-left and covered the code being edited.
+    const top = editorRect.top + PAD + (lineNum - 1) * LINE_HEIGHT - scrollTop + LINE_HEIGHT + 4;
+    const left = editorRect.left + GUTTER + PAD + (colInLine - 1) * charWidth - scrollLeft;
+    return { top, left };
   };
 
   /**

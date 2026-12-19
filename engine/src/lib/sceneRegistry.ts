@@ -90,3 +90,18 @@ export function removeEditorScene(
   const next = remaining.find((scene) => scene.id === fallbackActiveId) || remaining[0];
   return { scenes: remaining, nextActiveSceneId: next.id };
 }
+
+/**
+ * Delete a scene as one pure transaction. Persist current unsaved editor data
+ * first, then remove the requested scene and choose a valid active scene.
+ */
+export function deleteEditorScene(
+  scenes: EngineScene[],
+  activeSceneId: string,
+  currentObjects: RenderObject[],
+  currentVariables: GlobalVariable[],
+  removedSceneId: string,
+): { scenes: EngineScene[]; nextActiveSceneId: string | null } {
+  const persisted = persistActiveScene(scenes, activeSceneId, currentObjects, currentVariables);
+  return removeEditorScene(persisted, removedSceneId, activeSceneId);
+}

@@ -37,6 +37,8 @@ export interface ProjectPersistenceState {
    * the EXACT original name — the system never renames them.
    */
   renameCopiedObjects?: boolean;
+  /** Whether duplicate actions shift the new object by the default 20px. */
+  offsetDuplicatedObjects?: boolean;
   /**
    * When true, both auto-save and explicit save calls are disabled. Used by
    * the /play route and temporary collaboration clients so those sessions do
@@ -77,6 +79,7 @@ export function useProjectPersistence(state: ProjectPersistenceState) {
       gridSnapValue: state.gridSnapValue,
       graphicsQuality: state.graphicsQuality,
       renameCopiedObjects: state.renameCopiedObjects,
+      offsetDuplicatedObjects: state.offsetDuplicatedObjects,
       updatedAt: Date.now(),
     };
     // LATENCY FIX: removed `snapshot.size = JSON.stringify(snapshot).length`.

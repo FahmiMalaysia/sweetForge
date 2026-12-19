@@ -210,7 +210,7 @@ export function ProjectHome({
   };
 
   return (
-    <div className="relative min-h-screen bg-[#222] text-[#ccc] flex flex-col font-sans text-[11px] overflow-x-hidden">
+    <div className="flat-outline-ui relative min-h-screen bg-[#222] text-[#ccc] flex flex-col font-sans text-[11px] overflow-x-hidden">
       {/* Header — flat, no gradient, no shadow, sharp corners */}
       <header className="relative z-30 sticky top-0 border-b border-[#3a3a3a] bg-[#262626] px-4 sm:px-6 py-2">
         <div className="max-w-6xl mx-auto flex items-center justify-between gap-4">

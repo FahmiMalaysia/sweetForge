@@ -188,7 +188,7 @@ import { ResourcesPanel } from "./panels/ResourcesPanel";
 import { ProjectBackupsModal } from "./panels/ProjectBackupsModal";
 import { useScriptRunner } from "@/lib/useScriptRunner";
 import { createGameNode, repairObjectTreeIds } from "@/lib/projectRepair";
-import { createEditorScene, switchEditorScene } from "@/lib/sceneRegistry";
+import { createEditorScene, deleteEditorScene, switchEditorScene } from "@/lib/sceneRegistry";
 import { resolveSceneInstances, listEmbeddableScenes, sceneEmbedBlockReason, isVirtualInstanceId } from "@/lib/sceneInstances";
 import { useFontRegistration } from "./engine/hooks/useFontRegistration";
 import { useProjectPersistence } from "./engine/hooks/useProjectPersistence";
@@ -357,6 +357,11 @@ export default function GameEngineApp({ project, onBack, playOnly = false }: { p
   const [renameCopiedObjects, setRenameCopiedObjects] = useState<boolean>(
     () => project.renameCopiedObjects !== false
   );
+  // Default duplicate behavior offsets the clone so it is visible/selectable;
+  // users can switch this off when they need an exact-position duplicate.
+  const [offsetDuplicatedObjects, setOffsetDuplicatedObjects] = useState<boolean>(
+    () => project.offsetDuplicatedObjects !== false
+  );
   // logicalSize = SAIZ CANVAS TETAP (1280×720 atau 720×1280). SAMA untuk editor
   // dan run mode. Ini menjamin editor preview == run preview.
   const [logicalSize, setLogicalSize] = useState(() => getLogicalSizeForMode(resolveProjectResolutionMode(project)));
@@ -516,6 +521,7 @@ export default function GameEngineApp({ project, onBack, playOnly = false }: { p
     gridSnapValue,
     graphicsQuality,
     renameCopiedObjects,
+    offsetDuplicatedObjects,
     // Play-only sessions and collaboration clients use temporary projects;
     // never write either one into the local project database.
     disabled: playOnly || isClient,
@@ -1050,6 +1056,36 @@ export default function GameEngineApp({ project, onBack, playOnly = false }: { p
     if (connected) {
       logActivity("scene.add", `Added scene "${transition.activeScene.name}"`);
       setActiveScene(transition.activeScene.id);
+    }
+  };
+
+  const deleteScene = (sceneId: string) => {
+    // Compute a single immutable transaction from the latest editor snapshot.
+    // The old toolbar did setScenes(filter(...)) and then called switchScene()
+    // with a stale `scenes` closure. switchScene wrote that stale list back and
+    // reintroduced the deleted active scene.
+    if (scenes.length <= 1 || !scenes.some((scene) => scene.id === sceneId)) return;
+    const transition = deleteEditorScene(scenes, activeSceneId, objects, variables, sceneId);
+    const nextActiveId = transition.nextActiveSceneId;
+    const nextActiveScene = transition.scenes.find((scene) => scene.id === nextActiveId);
+    if (!nextActiveScene) return;
+
+    clearHistory(historyRef.current);
+    setScenes(transition.scenes);
+    if (sceneId === activeSceneId) {
+      setObjectsWithoutHistory(repairObjectTreeIds(nextActiveScene.objects || []));
+      setVariables(nextActiveScene.variables || []);
+      setActiveSceneId(nextActiveScene.id);
+      selectRootObject(null);
+      setSelectedChildId(null);
+      setSelectedScriptId(null);
+      setEditingScript(null);
+      bumpHistoryUi();
+      if (connected) setActiveScene(nextActiveScene.id);
+    }
+    if (connected) {
+      const removed = scenes.find((scene) => scene.id === sceneId);
+      logActivity("scene.delete", `Deleted scene "${removed?.name || sceneId}"`);
     }
   };
   const handleInputKeyDown = (
@@ -2347,6 +2383,13 @@ const selectedObj = objects.find((o)=>o.id === selectedId) || null;
         // Copy/paste setting (Engine Settings): OFF = keep the exact original
         // name, no " copy" suffix, no renaming.
         clone.name = renameCopiedObjects ? `${obj.name} copy` : obj.name;
+        if (offsetDuplicatedObjects) {
+            clone.transform = {
+                ...(clone.transform || {}),
+                x: (Number(clone.transform?.x) || 0) + 20,
+                y: (Number(clone.transform?.y) || 0) + 20,
+            };
+        }
         setObjects((prev) => [...prev, clone]);
         selectRootObject(clone.id);
     };
@@ -2653,7 +2696,11 @@ const selectedObj = objects.find((o)=>o.id === selectedId) || null;
                     children: newChildren,
                     parentId: newParentId,
                     transform: isRoot
-                        ? { ...obj.transform, x: (obj.transform.x || 0) + 20, y: (obj.transform.y || 0) + 20 }
+                        ? {
+                            ...obj.transform,
+                            x: (obj.transform.x || 0) + (offsetDuplicatedObjects ? 20 : 0),
+                            y: (obj.transform.y || 0) + (offsetDuplicatedObjects ? 20 : 0),
+                          }
                         : { ...obj.transform },
                 };
             };
@@ -4338,10 +4385,12 @@ const selectedObj = objects.find((o)=>o.id === selectedId) || null;
             devicePreview,
             displayMode,
             renameCopiedObjects,
+            offsetDuplicatedObjects,
           })}
           onSaveNow={saveProjectNow}
           addScene={addScene}
           switchScene={switchScene}
+          onDeleteScene={deleteScene}
           setScenes={setScenes}
           addObject={() => {
             if (effectiveAddDestination === "child" && addChildTarget) {
@@ -8328,6 +8377,8 @@ const selectedObj = objects.find((o)=>o.id === selectedId) || null;
         setShowWheelDebug={setShowWheelDebug}
         renameCopiedObjects={renameCopiedObjects}
         setRenameCopiedObjects={setRenameCopiedObjects}
+        offsetDuplicatedObjects={offsetDuplicatedObjects}
+        setOffsetDuplicatedObjects={setOffsetDuplicatedObjects}
       />
       {showResolutionGuide && (
         <ScriptingGuidePopup

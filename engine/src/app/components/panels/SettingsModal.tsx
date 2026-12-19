@@ -47,6 +47,8 @@ interface SettingsModalProps {
   // Copy/paste & duplicate naming toggle
   renameCopiedObjects: boolean;
   setRenameCopiedObjects: (v: boolean) => void;
+  offsetDuplicatedObjects: boolean;
+  setOffsetDuplicatedObjects: (v: boolean) => void;
 }
 
 /** Reusable custom toggle switch — same dark-theme styling as v0.2.1. */
@@ -92,6 +94,8 @@ export function SettingsModal({
   setShowWheelDebug,
   renameCopiedObjects,
   setRenameCopiedObjects,
+  offsetDuplicatedObjects,
+  setOffsetDuplicatedObjects,
 }: SettingsModalProps) {
   // Subscribe to language changes so the i18n labels update live.
   useLanguage();
@@ -214,6 +218,9 @@ export function SettingsModal({
             <div className="space-y-2">
               <Row label="Rename copied objects">
                 <Toggle on={renameCopiedObjects} onClick={() => setRenameCopiedObjects(!renameCopiedObjects)} />
+              </Row>
+              <Row label="Offset duplicates by 20 px">
+                <Toggle on={offsetDuplicatedObjects} onClick={() => setOffsetDuplicatedObjects(!offsetDuplicatedObjects)} />
               </Row>
             </div>
           </section>

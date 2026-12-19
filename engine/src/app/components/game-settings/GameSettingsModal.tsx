@@ -81,7 +81,7 @@ export function GameSettingsModal({ visible, onClose, settings, onChange, scenes
   };
 
   return (
-    <div className="fixed inset-0 z-[400] bg-black/70 flex items-start justify-center px-3 pt-2">
+    <div className="flat-outline-ui fixed inset-0 z-[400] bg-black/70 flex items-start justify-center px-3 pt-2">
       {/* v1.4.4 (user: "popup rapat ke atas + rapatkan space Y"): modal
           melekat di ATAS (items-start pt-2), tinggi penuh hampir ke bawah —
           tiada lagi modal terapung di tengah dengan ruang mati atas/bawah. */}
