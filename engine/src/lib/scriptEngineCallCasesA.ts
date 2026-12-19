@@ -136,7 +136,7 @@ export function execCallCasesA(name: string, args: any[], kwargs: Record<string,
         const typeVal = args[1];
         if ("type" in target && "collisionType" in target) {
           // Collision component
-n          target.collisionType = typeVal;
+          target.collisionType = typeVal;
         } else if ("bodyType" in target) {
           // Rigidbody
           target.bodyType = typeVal;
@@ -224,7 +224,7 @@ n          target.collisionType = typeVal;
     // apply_torque — apply rotational force to a rigidbody.
     //   apply_torque("player", 100)  → spin clockwise (positive torque)
     //   apply_torque("player", -100) → spin counter-clockwise
-n    //   apply_torque(100)            → apply to SELF (NEW)
+    //   apply_torque(100)            → apply to SELF (NEW)
     // Computed as: Δvrot = torque / inertia × dt
     // Inertia is auto-computed from mass + collision shape.
     case "apply_torque": {
@@ -250,7 +250,7 @@ n    //   apply_torque(100)            → apply to SELF (NEW)
         // Find collision component to compute inertia.
         const coll = target.components?.find((c: any) => c.type === "collision");
         // Compute inertia: I = mass × (w² + h²) / 12
-n        const mass = Math.max(0.01, Number(rb.mass ?? 1));
+        const mass = Math.max(0.01, Number(rb.mass ?? 1));
         const w = Math.max(5, Number(coll?.width ?? 50));
         const h = Math.max(5, Number(coll?.height ?? w));
         const inertia = Math.max(0.01, mass * (w * w + h * h) / 12);
@@ -681,7 +681,7 @@ n        const mass = Math.max(0.01, Number(rb.mass ?? 1));
       }
       // Common beginner workflow: attach this script to a CHILD Text object,
       // then paste the guide's text_write("Dialog", ...) sample without renaming
-n      // the object to exactly "Dialog". Do not fail silently — if the explicit
+      // the object to exactly "Dialog". Do not fail silently — if the explicit
       // name is not found, fall back to SELF when it has Text. The script host
       // then types into its own Text component and gives a clear warning.
       const selfHasText = !!obj?.components?.some((c: any) => c.type === "text");
