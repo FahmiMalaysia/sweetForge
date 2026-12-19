@@ -73,6 +73,7 @@ export const CHAPTER_META: Record<string, { group: GuideGroupId; order: number; 
   "wheel-suspension":   { group: "special", order: 20 },
   "collision-layers":   { group: "special", order: 21 },
   "tilemap":            { group: "special", order: 22 },
+  "component-api":      { group: "special", order: 22.5, titleMs: "Component & UI Control API", titleEn: "Component & UI Control API" },
   "parallax-tutorial":  { group: "special", order: 23, titleMs: "Parallax (Latar Belakang Berlapis)", titleEn: "Parallax Backgrounds" },
   "joystick-tutorial":  { group: "special", order: 24, titleMs: "Joystick Sentuh (Mobile)", titleEn: "Touch Joystick (Mobile)" },
   "drawing-editor":     { group: "special", order: 25, titleMs: "Editor Lukisan", titleEn: "Drawing Editor" },
@@ -362,7 +363,7 @@ on collision_enter("coin"):
         headingMs: "Tambah Rigidbody + Collision dulu",
         headingEn: "Add Rigidbody + Collision first",
         bodyMs: "Kalau nak objek jatuh ikut graviti dan melanggar lantai, tambah dua komponen di Properties: **Collision** (kotak/bulat/poligon) dan **Rigidbody**.\n• **Dynamic** = jatuh ikut graviti & boleh ditolak (pemain, kotak, kereta).\n• **Static** = tak bergerak langsung (lantai, dinding).\n• **Kinematic** = hanya bergerak bila skrip bagi halaju, tak jatuh graviti (platform bergerak).",
-        bodyEn: "For gravity and solid collisions, attach **Collision** (box/circle/polygon) and **Rigidbody** in the Properties.\n• **Dynamic** = affected by gravity & pushes (player, crates, cars).\n• **Static** = never moves (floors, walls).\n• **Kinematic** = moves only via script velocity, ignores gravity (moving platforms).",
+        bodyEn: "For gravity and solid collisions, attach **Collision** (box/circle/polygon) and **Rigidbody** in the Properties panel.\n• **Dynamic** = affected by gravity & pushes (player, crates, cars).\n• **Static** = never moves (floors, walls).\n• **Kinematic** = moves only via script velocity, ignores gravity (moving platforms).",
       },
       {
         headingMs: "Sistem koordinat: X kanan, Y KE BAWAH",
@@ -642,7 +643,7 @@ cur_mask = get_collision_mask("player")
         headingMs: "2. Alat lukis & Kawalan Skrin Sentuh",
         headingEn: "2. Painting tools & Touchscreen controls",
         bodyMs: "• **Brush:** cat satu petak, atau seret beberapa petak pada tileset untuk cap sekali gus.\n• **Rect:** seret untuk isi segi empat besar.\n• **Fill:** isi baldi kawasan bersambung.\n• **Pipet:** ketik petak di kanvas untuk salin petak (termasuk arah pusing/terbalik).\n• **Erase:** padam cara **Single**, **Rect** (segi empat), atau **Bucket**.\n• **Pusing & Terbalik (`0°`, `H`, `V`):** pusing 90° atau terbalikkan petak/corak sebelum cap.\n• **Skrin sentuh:** 1 jari = lukis, 2 jari = zoom & gerak kanvas tanpa melukis petak sesat. Tepi kanan & atas palette boleh diseret untuk ubah saiz.",
-        bodyEn: "• **Brush:** paint a single tile, or drag across the tileset for a multi-tile stamp.\n• **Rect:** drag to fill a rectangle.\n• **Fill:** bucket flood-fill a connected region.\n• **Pipet:** tap any painted tile on canvas to pick it (with its rotation/flip).\n• **Erase:** erase in **Single**, **Rect**, or **Bucket** mode.\n• **Rotate & Flip (`0°`, `H`, `V`):** rotate 90° or flip tiles/patterns before stamping.\n• **Touchscreen:** 1 finger paints, 2 fingers zoom & pan without stray strokes. Drag the right/top edge of the palette to resize it.",
+        bodyEn: "• **Brush:** paint a single tile, or drag across the tileset for a multi-tile stamp.\n• **Rect:** drag to fill a rectangle.\n• **Fill:** bucket flood-fill a connected region.\n• **Pipet:** tap any painted tile on canvas to pick it (with its rotation/flip).\n• **Erase:** erase in **Single**, **Rect** (rectangle), or **Bucket** mode.\n• **Rotate & Flip (`0°`, `H`, `V`):** rotate 90° or flip tiles/patterns before stamping.\n• **Touchscreen:** 1 finger paints, 2 fingers zoom & pan without stray strokes. Drag the right/top edge of the palette to resize it.",
       },
       {
         headingMs: "3. Patterns, Autotile 3×3 & Petak Beranimasi",
@@ -695,6 +696,168 @@ on collision_enter("goal"):
         headingEn: "Debug Visualisation toggles in Settings",
         bodyMs: "Buka **Menu Projek → Settings → Debug Visualisation** untuk hidup/matikan:\n• **World Origin Axes** — paksi tengah dunia `(0,0)`.\n• **Camera Frame** — bingkai kawasan kamera.\n• **Wheel Limits & Links (tire → car)** — panduan had tayar & nama sambungan.",
         bodyEn: "Open **Project Menu → Settings → Debug Visualisation** to toggle:\n• **World Origin Axes** — world `(0,0)` axes.\n• **Camera Frame** — camera viewport bounds.\n• **Wheel Limits & Links (tire → car)** — live wheel travel track & link labels.",
+      },
+    ],
+  },
+
+  "component-api": {
+    id: "component-api",
+    group: "special",
+    titleMs: "Component & UI Control API",
+    titleEn: "Component & UI Control API",
+    pitchMs: "Kawal 100% property component dan UI Control melalui kod — gaya sama macam transform(). Semua kwargs dibaca dari registry skema, jadi property baharu automatik boleh dikawal.",
+    pitchEn: "Control 100% of component and UI Control properties from code — same style as transform(). All kwargs come from the schema registry, so future properties are automatically scriptable.",
+    sections: [
+      {
+        headingMs: "1. Gaya transform() untuk semua component",
+        headingEn: "The transform() style for every component",
+        bodyMs: "Setiap component ada fungsi keluarga sendiri, ikut corak yang sama dengan `transform()`:\n• `sprite(...)` untuk diri sendiri, `sprite_obj(\"nama\", ...)` untuk objek lain.\n• Semua kwargs boleh dicampur — hanya yang awak beri yang berubah.\n• Component yang TAK WUJUD dicipta automatik (macam set_text).\n• Fungsi lama (set_sprite, style_text, set_rigidbody, set_collision, set_text) kekal berfungsi.",
+        bodyEn: "Every component gets its own function family, same pattern as `transform()`:\n• `sprite(...)` for self, `sprite_obj(\"name\", ...)` for another object.\n• Mix any kwargs — only what you pass changes.\n• A MISSING component is auto-created (like set_text).\n• Legacy functions (set_sprite, style_text, set_rigidbody, set_collision, set_text) keep working.",
+        code: code(`
+# SPRITE — color, image, tint, stretch, tile
+sprite(color="#ff0000", image="hero.png", tint="#8cf", stretch=False, tile=True, tile_scale=2)
+sprite_obj("player", color="#ff0000")
+
+# RIGIDBODY — fizik
+rigidbody(mass=2, gravity=1, bodyType="dynamic", sensorType="solid", freezeRotation=False, restitution=0.5, friction=0.3)
+rigidbody_obj("crate", mass=5)
+
+# COLLISION — bentuk langgar
+collision(shape="box", width=50, height=20, offsetX=0, offsetY=0, layer=1, mask=65535)
+collision_obj("wall", "circle", width=30)   # shape boleh jadi positional
+
+# TEXT — semua property teks
+text(value="Hello", color="#fff", size=24, font="Arial", align="center", valign="middle", wrap="wrap", line_height=1.25, letter_spacing=0, shadow=True, outline=2, outline_color="#000", bbcode=True, visible_chars=-1, opacity=1)
+text_obj("labelNama", value=g.player_name, size=18)
+
+# ANIMATION
+animation(clip="walk", autoplay=True, loop=True, speed=1, fps=12, playing=True)
+animation_obj("player", clip="idle", loop=True)
+`),
+      },
+      {
+        headingMs: "2. UI Control — 100% property dari Properties panel",
+        headingEn: "UI Control — 100% of the Properties panel",
+        bodyMs: "Objek UI Control (toggle, text input, dropdown, tab, tooltip) kini BOLEH dikawal penuh melalui kod. Nama kwargs SAMA dengan field dalam panel Properties. Objek tanpa UI control akan dapat config lalai automatik.",
+        bodyEn: "UI Control objects (toggle, text input, dropdown, tab, tooltip) are now fully scriptable. Kwargs names MATCH the Properties panel fields. Objects without a UI control get a default config automatically.",
+        code: code(`
+ui_control(label="Music", value=True, cornerRadius=12, accentColor="#7c6cff")
+ui_control_obj("btnStart", label="GO", fontSize=32, backgroundColor="#1e1e2e")
+ui_control_by_id("abc123", opacity=0.5)
+
+# Senarai penuh property (kwargs = nama field Properties):
+#   self.uiControl.kind            toggle/text_input/dropdown/tab/tooltip
+#   self.uiControl.label           self.uiControl.value
+#   self.uiControl.placeholder     self.uiControl.placeholderColor
+#   self.uiControl.menuBackgroundColor   self.uiControl.menuTextColor
+#   self.uiControl.options         self.uiControl.targetObjectId
+#   self.uiControl.disabled        self.uiControl.backgroundColor
+#   self.uiControl.textColor       self.uiControl.borderColor
+#   self.uiControl.borderWidth     self.uiControl.cornerRadius
+#   self.uiControl.padding         self.uiControl.fontFamily
+#   self.uiControl.fontSize        self.uiControl.fontWeight
+#   self.uiControl.textAlign       self.uiControl.contentGap
+#   self.uiControl.toggleWidth     self.uiControl.toggleHeight
+#   self.uiControl.toggleKnobSize  self.uiControl.toggleRadius
+#   self.uiControl.toggleInset     self.uiControl.knobColor
+#   self.uiControl.tabIndicatorSize  self.uiControl.opacity
+#   self.uiControl.hoverColor      self.uiControl.activeColor
+#   self.uiControl.disabledColor   self.uiControl.accentColor
+
+# Nilai semasa — baca & tulis:
+if ui_value("btnMusic") == True:
+    play_sound("music", 1.0)
+set_ui_value("btnMusic", False)
+set_ui_value(True)          # self
+`),
+      },
+      {
+        headingMs: "3. Events UI — aliran text input > enter",
+        headingEn: "UI events — the text input > enter flow",
+        bodyMs: "Empat event baharu untuk UI Control: `ui_change` (nilai berubah), `ui_submit` (text input ditekan Enter/Done), `ui_focus` dan `ui_blur`. Filter ialah NAMA objek control. Gunakan `close_keyboard()` untuk tutup keyboard device. Globals `ui_control_name` dan `ui_control_value` memberi control yang mencetuskan event.",
+        bodyEn: "Four new UI events: `ui_change` (value changed), `ui_submit` (text input Enter/Done), `ui_focus` and `ui_blur`. The filter is the control OBJECT NAME. Use `close_keyboard()` to dismiss the device keyboard. Globals `ui_control_name` and `ui_control_value` tell you which control fired.",
+        code: code(`
+on ui_change("button"):
+    if ui_value("button") == True:
+        play_sound("music", 1.0)
+    else:
+        stop_sound("music")
+
+on ui_submit("input"):
+    nama = ui_value("input")
+    set_text_obj("labelNama", nama)
+    set_ui_value("input", "")         # clear
+    close_keyboard()                  # tutup keyboard device
+
+on ui_focus("input"):
+    ui_control_obj("input", borderColor="#7c6cff")
+
+on ui_blur("input"):
+    ui_control_obj("input", borderColor="#444444")
+`),
+      },
+      {
+        headingMs: "4. Component lifecycle — add / delete / check",
+        headingEn: "Component lifecycle — add / delete / check",
+        bodyMs: "Script kini boleh tambah, padam dan semak component secara runtime:\n• `add_component(target, jenis, kwargs...)` — idempotent: kalau component dah ada, ia di-adjust sahaja. Jenis: sprite, rigidbody, collision, text, animation, wheel, ui.\n• `remove_component(target, jenis)` — padam component pertama jenis itu.\n• `has_component`, `component_obj`, `component_count` untuk semak.\n• `component_obj` pulang None kalau tiada — sesuai untuk check `if c != None:`. Perubahan runtime adalah SEMENTARA — kembali seperti asal bila Stop.",
+        bodyEn: "Scripts can now add, remove and inspect components at runtime:\n• `add_component(target, type, kwargs...)` — idempotent: an existing component is adjusted, not duplicated. Types: sprite, rigidbody, collision, text, animation, wheel, ui.\n• `remove_component(target, type)` — removes the first component of that type.\n• `has_component`, `component_obj`, `component_count` for checks.\n• `component_obj` returns None when missing — great for `if c != None:` checks. Runtime changes are TEMPORARY — the editor scene is restored on Stop.",
+        code: code(`
+add_component("player", "rigidbody", mass=2)
+add_component("enemy", "collision", shape="box", width=40)
+add_component("hud", "text", value="HP: 3", size=20)
+add_component("cube", "sprite", color="#ff0000")
+add_component("panel", "ui", backgroundColor="#222222")   # uiControl
+
+if has_component("player", "collision") == False:
+    add_component("player", "collision", shape="circle", width=30)
+
+c = component_obj("player", "collision")
+if c != None:
+    set(c, width=120, height=40)
+    w = get(c, "width")
+
+remove_component("player", "rigidbody")
+print(component_count("player"))
+`),
+      },
+      {
+        headingMs: "5. Property baharu automatik boleh dikawal",
+        headingEn: "New properties are automatically scriptable",
+        bodyMs: "Semua kwargs di atas dibaca dari REGISTRY SKEMA (scriptApiRegistry.ts) — sumber kebenaran yang sama dengan panel Properties. Bila pembangun projek tambah ciri baharu pada component/UI Control, cukup daftarkan sekali dalam PROPERTY_GROUPS — syntax, autocomplete dan guide hidup sendiri; test coverage akan gagal kalau tertinggal. Path generik turut divalidasi: typo macam `set_property(\"player\", \"collsion.width\", 10)` kini beri amaran dengan cadangan, bukan cipta data sampah secara senyap.",
+        bodyEn: "All kwargs above are read from the SCHEMA REGISTRY (scriptApiRegistry.ts) — the same source of truth as the Properties panel. When a maintainer adds a new component/UI feature, one PROPERTY_GROUPS entry lights up the syntax, autocomplete and guide; the coverage test fails if it is missed. Generic paths are validated too: typos like `set_property(\"player\", \"collsion.width\", 10)` now warn with a suggestion instead of silently creating junk data.",
+        code: code(`
+# Generic paths — kini divalidasi lawan registry:
+set_property("player", "uiControl.cornerRadius", 8)
+set_property("player", "transform.visible", False)
+set_property("player", "sprite.tileScale", 2)
+baca = get_property("btnStart", "uiControl.value")
+
+# Property lain-lain component (contoh penuh):
+#   self.transform.visible    self.sprite.tint      self.sprite.tile
+#   self.sprite.tileScale     self.sprite.tileOffsetX   self.sprite.tileOffsetY
+#   self.rigidbody.mass       self.rigidbody.freezeRotation
+#   self.rigidbody.restitution  self.rigidbody.friction
+#   self.collision.layer      self.collision.mask
+#   self.text.valign          self.text.wrap        self.text.lineHeight
+#   self.text.letterSpacing   self.text.bbcode      self.text.visibleChars
+#   self.text.opacity         self.animation.frames
+#   self.sprite.assetUrl      self.sprite.stretch   self.sprite.color
+#   self.rigidbody.gravity    self.rigidbody.bodyType  self.rigidbody.sensorType
+#   self.collision.collisionType  self.collision.width  self.collision.height
+#   self.collision.offsetX    self.collision.offsetY   self.collision.points
+#   self.text.text            self.text.color       self.text.fontSize
+#   self.text.fontFamily      self.text.align       self.text.shadow
+#   self.text.outlineWidth    self.text.outlineColor
+#   self.animation.clipId     self.animation.autoplay  self.animation.playing
+#   self.animation.loop       self.animation.speed  self.animation.fps
+#   self.position.x           self.position.y       self.scale.x
+#   self.size.y               self.velocity.vx      self.velocity.vy
+#   self.velocity.vrot        self.props.hp         self.props.damage
+#   self.props.item_id        self.transform.x      self.transform.y
+#   self.transform.sX         self.transform.sY     self.transform.rot
+#   self.transform.opacity    self.transform.z      self.transform.ui
+#   self.transform.anchor
+`),
       },
     ],
   },
