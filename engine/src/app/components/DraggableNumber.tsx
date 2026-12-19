@@ -209,7 +209,7 @@ export const DraggableNumber = ({
         type="button"
         onClick={openPopup}
         title="Tap untuk popup: drag nombor ← → atau taip dengan keyboard"
-        className="w-full min-w-0 bg-transparent text-[#e0e0e0] text-xs px-2 py-0.5 text-left font-mono hover:bg-[#333]/50 active:bg-[#333] transition-colors cursor-pointer"
+        className="w-full min-w-0 bg-transparent text-[#e0e0e0] text-xs px-2 py-0.5 text-left font-mono tabular-nums hover:bg-[#333]/50 active:bg-[#333] transition-colors cursor-pointer"
       >
         {numVal.toFixed(decimals)}
       </button>
