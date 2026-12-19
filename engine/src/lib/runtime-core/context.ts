@@ -160,6 +160,18 @@ export function resolveEventArg(
   if (eventType === "event_screen_touch" || eventType === "event_obj_touch") {
     return state.globals._lastTouchType;
   }
+  // UI CONTROL EVENTS (v2.0.14) — filter ialah NAMA control yang
+  // menghasilkan event (host set `_lastUiControlName` sebelum dispatch).
+  // `on ui_change("btnMusic"):` hanya jalan bila control itu berubah;
+  // `on ui_change:` tanpa arg jalan untuk semua control.
+  if (
+    eventType === "event_ui_change" ||
+    eventType === "event_ui_submit" ||
+    eventType === "event_ui_focus" ||
+    eventType === "event_ui_blur"
+  ) {
+    return state.globals._lastUiControlName || fallbackTargetName;
+  }
   return fallbackTargetName;
 }
 
